@@ -758,7 +758,7 @@ async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
         await chrome.tabGroups.update(targetGroupId, {
           title: groupTitle,
           color: groupColor,
-          collapsed: false,
+          collapsed: Boolean(settings.backgroundTabs),
         });
       }
       return targetGroupId;
@@ -772,7 +772,7 @@ async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
       await chrome.tabGroups.update(newGroupId, {
         title: groupTitle,
         color: groupColor,
-        collapsed: false,
+        collapsed: Boolean(settings.backgroundTabs),
       });
     }
     return newGroupId;
