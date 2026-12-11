@@ -223,21 +223,21 @@ async function updateActionBadge(state) {
       await chrome.action.setBadgeText({ text: "×" });
       await chrome.action.setBadgeBackgroundColor({ color: "#e11d48" });
       await chrome.action.setBadgeTextColor?.({ color: "#ffffff" });
-      await chrome.action.setTitle({ title: "Antigravity-Chrome · 已急停（点击打开侧边栏解除）" });
+      await chrome.action.setTitle({ title: "Browser MCP · Stopped (Click to resume)" });
     } else if (state.connected) {
       await chrome.action.setIcon({ path: ONLINE_ACTION_ICONS });
       await chrome.action.setBadgeText({ text: "" });
-      await chrome.action.setTitle({ title: "Antigravity-Chrome · 已连接（本机 MCP 在线）" });
+      await chrome.action.setTitle({ title: "Browser MCP · Connected" });
     } else if (state.connecting) {
       await chrome.action.setIcon({ path: DEFAULT_ACTION_ICONS });
       await chrome.action.setBadgeText({ text: "·" });
       await chrome.action.setBadgeBackgroundColor({ color: "#4f46d9" });
       await chrome.action.setBadgeTextColor?.({ color: "#ffffff" });
-      await chrome.action.setTitle({ title: "Antigravity-Chrome · 正在连接本机 MCP..." });
+      await chrome.action.setTitle({ title: "Browser MCP · Connecting..." });
     } else {
       await chrome.action.setIcon({ path: DEFAULT_ACTION_ICONS });
       await chrome.action.setBadgeText({ text: "" });
-      await chrome.action.setTitle({ title: "Antigravity-Chrome · 反重力 Net.Coffee 优化版" });
+      await chrome.action.setTitle({ title: "Browser MCP · Chrome Bridge" });
     }
   } catch {}
 }
@@ -654,7 +654,7 @@ async function runInTab(tabId, func, args = []) {
   return first.result;
 }
 
-const ANTIGRAVITY_GROUP_TITLE = "Antigravity";
+const ANTIGRAVITY_GROUP_TITLE = "AI";
 
 function resolveUiLang(settings) {
   if (settings?.uiLang === "zh" || settings?.uiLang === "en") return settings.uiLang;

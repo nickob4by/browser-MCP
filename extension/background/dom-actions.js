@@ -13,12 +13,10 @@
  */
 export function injectedShowHud(payload) {
   const HOST_ID = "__chrome_mcp_pilot_hud__";
-  const opts = typeof payload === "string" ? { action: payload, lang: "zh" } : payload || {};
-  const lang = opts.lang === "en" ? "en" : "zh";
-  const action = String(opts.action || (lang === "zh" ? "自动化执行中" : "Active"));
-  const bannerTitle =
-    lang === "zh" ? "当前窗口正在由 Antigravity 自动化操作" : "Automated by Antigravity";
-  const stopLabel = lang === "zh" ? "■ 停止 (Esc)" : "■ Stop (Esc)";
+  const opts = typeof payload === "string" ? { action: payload } : payload || {};
+  const action = String(opts.action || "Active");
+  const bannerTitle = "Automated by AI";
+  const stopLabel = "■ Stop (Esc)";
 
   const triggerAbort = () => {
     try {
