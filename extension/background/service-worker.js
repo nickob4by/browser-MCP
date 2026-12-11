@@ -43,7 +43,7 @@ const DEFAULT_SETTINGS = {
   autoTabGroup: true,
   maxAiTabs: 3, // 0 = unlimited, 1 | 2 | 3 | 5
   idleCloseMinutes: 0, // 0 = off, 5 | 15 | 30
-  backgroundTabs: false, // true = open AI tabs in background without stealing focus
+  backgroundTabs: true, // true = open AI tabs in background without stealing focus
   domainPolicyMode: "denylist", // "denylist" | "allowlist"
   protectPaymentPages: true,
   auditRetentionHours: 168, // 0 = manual, 1, 8, 24, 168 (7d), 720 (30d)

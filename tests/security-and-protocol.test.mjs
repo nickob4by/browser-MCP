@@ -470,7 +470,7 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   const swSrc = fs.readFileSync(path.join(ROOT, "extension", "background", "service-worker.js"), "utf8");
   assert.match(swSrc, /maxAiTabs:\s*3/, "Expected default maxAiTabs: 3 in service-worker.js");
   assert.match(swSrc, /idleCloseMinutes:\s*0/, "Expected default idleCloseMinutes: 0 in service-worker.js");
-  assert.match(swSrc, /backgroundTabs:\s*false/, "Expected default backgroundTabs: false in service-worker.js");
+  assert.match(swSrc, /backgroundTabs:\s*true/, "Expected default backgroundTabs: true in service-worker.js");
   assert.match(swSrc, /domainPolicyMode:\s*"denylist"/, "Expected default domainPolicyMode in service-worker.js");
   assert.match(swSrc, /CLOSE_AI_TABS/, "Expected CLOSE_AI_TABS message handler in service-worker.js");
   assert.match(html, /id="select-max-tabs"/, "Expected max AI tabs control in sidepanel.html");
