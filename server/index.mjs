@@ -247,7 +247,7 @@ function printHelp() {
       "",
       "Environment Variables:",
       "  CHROME_MCP_PORT          Loopback WebSocket port (1024-65535, default: 18765)",
-      "  CHROME_MCP_HUB_PORT      Loopback multi-agent Hub IPC port (default: CHROME_MCP_PORT + 1)",
+      "  CHROME_MCP_HUB_PORT      Loopback multi-agent Hub IPC port (default: CHROME_MCP_PORT + 100)",
       "  CHROME_MCP_TOKEN         Optional custom pairing token (>= 16 chars; avoids writing token file)",
       "  CHROME_MCP_EXTENSION_ID  Optional 32-char Chrome Extension ID to pin WebSocket Origin strictly",
       "",
@@ -284,7 +284,7 @@ async function main() {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error(`Invalid CHROME_MCP_PORT: ${process.env.CHROME_MCP_PORT}`);
   }
-  const hubPort = Number(process.env.CHROME_MCP_HUB_PORT || port + 1);
+  const hubPort = Number(process.env.CHROME_MCP_HUB_PORT || port + 100);
   if (!Number.isInteger(hubPort) || hubPort < 1024 || hubPort > 65535 || hubPort === port) {
     throw new Error(`Invalid CHROME_MCP_HUB_PORT: ${process.env.CHROME_MCP_HUB_PORT}`);
   }
