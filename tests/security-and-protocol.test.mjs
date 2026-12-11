@@ -478,6 +478,10 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   assert.match(html, /id="btn-close-ai-tabs"/, "Expected one-click close AI tabs button in sidepanel.html");
   assert.match(html, /id="chk-bg-tabs"/, "Expected background tabs toggle in sidepanel.html");
   assert.match(html, /id="select-domain-mode"/, "Expected domain policy mode selector in sidepanel.html");
+  assert.match(swSrc, /async function getAgentGroupIds\s*\(/, "Expected getAgentGroupIds helper in service-worker.js");
+  assert.match(swSrc, /async function assertTabInAgentGroup\s*\(/, "Expected assertTabInAgentGroup helper in service-worker.js");
+  assert.match(swSrc, /async function resolveTargetTab\s*\(\s*tabId\s*,\s*agentCtx\s*=\s*null\s*\)/, "Expected resolveTargetTab to accept agentCtx");
+  assert.match(swSrc, /await assertTabInAgentGroup\(existing,\s*agentCtx\)/, "Expected assertTabInAgentGroup enforcement in switch/close tab");
   assert.match(swSrc, /groupTitle:\s*"antigravity"/, "Expected antigravity tab group in service-worker.js");
   assert.match(swSrc, /groupTitle:\s*"opencode"/, "Expected opencode tab group in service-worker.js");
   assert.match(swSrc, /groupTitle:\s*"codex"/, "Expected codex tab group in service-worker.js");

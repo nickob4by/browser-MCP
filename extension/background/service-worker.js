@@ -628,12 +628,49 @@ function redactArgsForAudit(tool, args, executionResult = null) {
   return clone;
 }
 
-async function resolveTargetTab(tabId) {
+async function getAgentGroupIds(agentCtx) {
+  if (!agentCtx?.groupTitle || !chrome.tabGroups?.query) return null;
+  try {
+    const groups = await chrome.tabGroups.query({ title: agentCtx.groupTitle });
+    return new Set(groups.map((g) => g.id));
+  } catch {
+    return new Set();
+  }
+}
+
+async function assertTabInAgentGroup(tab, agentCtx) {
+  if (!agentCtx?.groupTitle) return;
+  const groupIds = await getAgentGroupIds(agentCtx);
+  if (!groupIds || !groupIds.has(tab?.groupId)) {
+    throw new Error(
+      `Tab ${tab?.id ?? "unknown"} is outside the "${agentCtx.groupTitle}" tab group. Open a tab with browser_open_tab or target a tab inside your group.`
+    );
+  }
+}
+
+async function resolveTargetTab(tabId, agentCtx = null) {
   if (Number.isInteger(tabId) && tabId > 0) {
     const tab = await chrome.tabs.get(tabId);
     if (!tab) throw new Error(`Tab ${tabId} not found.`);
+    await assertTabInAgentGroup(tab, agentCtx);
     return tab;
   }
+
+  if (agentCtx?.groupTitle) {
+    const groupIds = await getAgentGroupIds(agentCtx);
+    if (groupIds && groupIds.size > 0) {
+      const allTabs = await chrome.tabs.query({});
+      const groupTabs = allTabs.filter((t) => groupIds.has(t.groupId));
+      if (groupTabs.length > 0) {
+        const activeInGroup = groupTabs.find((t) => t.active);
+        return activeInGroup || groupTabs[groupTabs.length - 1];
+      }
+    }
+    throw new Error(
+      `No tabs exist in the "${agentCtx.groupTitle}" group yet. Call browser_open_tab first.`
+    );
+  }
+
   const win = await chrome.windows.getLastFocused({ populate: true });
   const activeTab = win?.tabs?.find((t) => t.active);
   if (activeTab) return activeTab;
@@ -819,7 +856,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
 
   if (tool === "browser_status") {
     const [tab, aiTabStats] = await Promise.all([
-      resolveTargetTab(null).catch(() => null),
+      resolveTargetTab(null, agentCtx).catch(() => null),
       getAiTabStats(),
     ]);
     return {
@@ -845,7 +882,11 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
 
   if (tool === "browser_list_tabs") {
     const queryOpts = args.currentWindowOnly ? { currentWindow: true } : {};
-    const tabs = await chrome.tabs.query(queryOpts);
+    let tabs = await chrome.tabs.query(queryOpts);
+    if (agentCtx?.groupTitle) {
+      const groupIds = await getAgentGroupIds(agentCtx);
+      tabs = groupIds && groupIds.size > 0 ? tabs.filter((t) => groupIds.has(t.groupId)) : [];
+    }
     return {
       ok: true,
       count: tabs.length,
@@ -870,7 +911,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
   if (!skipApproval && settings.permissionMode === "confirm" && !isReadOnly) {
     const previewTab = args.tabId
       ? await chrome.tabs.get(args.tabId).catch(() => null)
-      : await resolveTargetTab(null).catch(() => null);
+      : await resolveTargetTab(null, agentCtx).catch(() => null);
     const workflowHint =
       tool === "browser_run_workflow" && Array.isArray(args.steps)
         ? `workflow(${args.steps.map((s) => s.action).join(" -> ")})`
@@ -886,12 +927,13 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     const steps = Array.isArray(args.steps) ? args.steps : [];
     const stopOnError = args.stopOnError !== false;
     const compactOutput = args.compactOutput !== false;
-    const baseTab = await resolveTargetTab(args.tabId);
-    let currentTabId = baseTab.id;
+    const startsWithOpenTab = !args.tabId && steps[0]?.action === "open_tab";
+    const baseTab = startsWithOpenTab ? null : await resolveTargetTab(args.tabId, agentCtx);
+    let currentTabId = baseTab ? baseTab.id : null;
 
     const summaries = [];
     let lastContentResult = null;
-    let lastMeta = { title: baseTab.title || "", url: baseTab.url || "" };
+    let lastMeta = { title: baseTab?.title || "", url: baseTab?.url || "" };
 
     for (let i = 0; i < steps.length; i += 1) {
       const liveState = await getRuntimeState();
@@ -1046,6 +1088,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
 
   if (tool === "browser_switch_tab") {
     const existing = await chrome.tabs.get(args.tabId);
+    await assertTabInAgentGroup(existing, agentCtx);
     const domainErr = getDomainPolicyBlockReason(existing?.url || "", settings);
     if (domainErr) throw new Error(domainErr);
 
@@ -1058,6 +1101,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
 
   if (tool === "browser_close_tab") {
     const existing = await chrome.tabs.get(args.tabId);
+    await assertTabInAgentGroup(existing, agentCtx);
     const domainErr = getDomainPolicyBlockReason(existing?.url || "", settings);
     if (domainErr) throw new Error(domainErr);
 
@@ -1066,7 +1110,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     return { ok: true, closedTabId: args.tabId };
   }
 
-  const tab = await resolveTargetTab(args.tabId);
+  const tab = await resolveTargetTab(args.tabId, agentCtx);
 
   if (tool === "browser_navigate") {
     assertUrlPermitted(args.url, settings);
