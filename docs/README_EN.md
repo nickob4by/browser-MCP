@@ -1,3 +1,5 @@
+> This guide describes the upstream Antigravity-Chrome project. For the Browser MCP fork, see the [current setup and permissions](../README.md).
+
 <div align="center">
 
 <p>

@@ -16,8 +16,14 @@ const els = {
   statusPill: document.getElementById("status-pill"),
   statusText: document.getElementById("status-text"),
   btnTheme: document.getElementById("btn-theme"),
+  btnTakeover: document.getElementById("btn-takeover"),
   btnKill: document.getElementById("btn-kill"),
   btnReleaseKill: document.getElementById("btn-release-kill"),
+
+  takeoverCard: document.getElementById("takeover-card"),
+  takeoverReason: document.getElementById("takeover-reason"),
+  takeoverUrl: document.getElementById("takeover-url"),
+  btnTakeoverDone: document.getElementById("btn-takeover-done"),
 
   approvalCard: document.getElementById("approval-card"),
   approvalTool: document.getElementById("approval-tool"),
@@ -88,6 +94,7 @@ const els = {
 
 let currentApprovalId = null;
 let latestLogs = [];
+let lastAuditSignature = "";
 let activeAgent = "antigravity";
 
 function sendBg(msg) {
@@ -102,7 +109,7 @@ function getHubPort(hubId) {
 
 function getAgentConfigText(agent) {
   const p = String(getHubPort(agent));
-  const serverPath = "D:/Antigravity-Chrome/server/index.mjs";
+  const serverPath = "<absolute path to this Browser MCP clone>/server/index.mjs";
   const targetHint = {
     antigravity: "your Antigravity MCP config (~/.gemini/config/mcp_config.json)",
     opencode: "your OpenCode MCP config (opencode.json)",
@@ -110,7 +117,7 @@ function getAgentConfigText(agent) {
     claude: "your Claude MCP config (claude_desktop_config.json or .mcp.json)",
   }[agent] || "your MCP config";
 
-  return `Add the "browser-mcp" stdio MCP server to ${targetHint} (without overwriting existing servers), then reload MCP:\n- command: node\n- args: ["${serverPath}"]\n- env: { "CHROME_MCP_PORT": "${p}" }`;
+  return `Add the "browser-mcp" stdio MCP server to ${targetHint} using my local Browser MCP installation. Keep existing servers and reload MCP. Use these settings:\n- command: node\n- args: ["${serverPath}"]\n- env: { "CHROME_MCP_PORT": "${p}" }`;
 }
 
 function renderAgentConfig() {
@@ -170,6 +177,9 @@ function updateCloseAiTabsButton(count) {
 
 function renderAuditLogs(logs) {
   latestLogs = logs;
+  const sig = `${logs?.length || 0}:${logs?.[0]?.id || ""}:${logs?.[0]?.time || logs?.[0]?.ts || ""}`;
+  if (sig === lastAuditSignature) return;
+  lastAuditSignature = sig;
   els.auditList.textContent = "";
   if (!logs || logs.length === 0) {
     const li = document.createElement("li");
@@ -191,7 +201,8 @@ function renderAuditLogs(logs) {
     tool.textContent = `${entry.ok === false ? "✗ " : "✓ "}${agentPrefix}${entry.tool || "action"}`;
     const time = document.createElement("span");
     time.className = "audit-time";
-    time.textContent = entry.ts ? new Date(entry.ts).toLocaleTimeString() : "";
+    const rawTime = entry.time || entry.ts;
+    time.textContent = rawTime ? new Date(rawTime).toLocaleTimeString() : "";
     top.append(tool, time);
     li.appendChild(top);
 
@@ -266,9 +277,13 @@ function renderState(payload) {
   updateCloseAiTabsButton(rs.aiTabCount);
 
   els.statusPill.className = "status-pill";
+  const takeoverActive = Boolean(rs.takeover?.active && !rs.killSwitchActive);
   if (rs.killSwitchActive) {
     els.statusPill.classList.add("status-stopped");
     els.statusText.textContent = "Stopped";
+  } else if (takeoverActive) {
+    els.statusPill.classList.add("status-takeover");
+    els.statusText.textContent = "Your Turn";
   } else if (rs.connected) {
     els.statusPill.classList.add("status-online");
     els.statusText.textContent = "Connected";
@@ -282,8 +297,17 @@ function renderState(payload) {
 
   els.btnConnect.classList.toggle("hidden", Boolean(rs.connected));
   els.btnDisconnect.classList.toggle("hidden", !rs.connected);
+  els.btnTakeover.classList.toggle("hidden", !rs.connected || Boolean(rs.killSwitchActive) || takeoverActive);
   els.btnKill.classList.toggle("hidden", Boolean(rs.killSwitchActive));
   els.btnReleaseKill.classList.toggle("hidden", !rs.killSwitchActive);
+
+  if (takeoverActive) {
+    els.takeoverReason.textContent = rs.takeover.reason || "Complete your input, then click Done.";
+    els.takeoverUrl.textContent = rs.takeover.tabUrl || "";
+    els.takeoverCard.classList.remove("hidden");
+  } else {
+    els.takeoverCard.classList.add("hidden");
+  }
 
   if (rs.lastError) showError(rs.lastError);
 
@@ -308,29 +332,7 @@ for (const pill of els.agentPills) {
   pill.addEventListener("click", () => {
     activeAgent = pill.dataset.agent;
     for (const p of els.agentPills) p.classList.toggle("active", p === pill);
-    function resolveEffectiveTheme(pref) {
-  if (pref === "light" || pref === "dark") return pref;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function applyTheme(pref) {
-  const effective = resolveEffectiveTheme(pref);
-  document.documentElement.dataset.theme = effective;
-  els.btnTheme.textContent = effective === "dark" ? "Light" : "Dark";
-}
-
-chrome.storage.local.get(["uiTheme"], ({ uiTheme }) => {
-  applyTheme(uiTheme || "system");
-});
-
-els.btnTheme.addEventListener("click", () => {
-  const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-  const next = current === "dark" ? "light" : "dark";
-  applyTheme(next);
-  chrome.storage.local.set({ uiTheme: next });
-});
-
-renderAgentConfig();
+    renderAgentConfig();
   });
 }
 
@@ -396,6 +398,14 @@ els.btnConnect.addEventListener("click", async () => {
 
 els.btnDisconnect.addEventListener("click", async () => {
   await sendBg({ type: "DISCONNECT_ALL" });
+});
+
+els.btnTakeover.addEventListener("click", async () => {
+  await sendBg({ type: "TAKEOVER_START" });
+});
+
+els.btnTakeoverDone.addEventListener("click", async () => {
+  await sendBg({ type: "TAKEOVER_DONE" });
 });
 
 els.btnKill.addEventListener("click", async () => {

@@ -268,6 +268,34 @@ export const TOOL_DEFINITIONS = [
     annotations: { readOnlyHint: false, destructiveHint: true },
   },
   {
+    name: "browser_set_files",
+    description:
+      "Set local files on an <input type=\"file\"> element via Chrome DevTools Protocol (DOM.setFileInputFiles), firing native input/change events like a real picker selection. Use for upload fields that have no snapshot ref (hidden file inputs). Paths must be absolute; the browser process reads them from disk. Target by CSS selector (use 'index' when several inputs match, e.g. index 0 = first upload/CV, index 1 = second/photo) or by snapshot ref. Elements inside shadow DOM are not reachable.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "Element ref from browser_snapshot (e.g., 'e5')." },
+        selector: { type: "string", description: "CSS selector for the file input (e.g., 'input[type=\"file\"]')." },
+        index: {
+          type: "integer",
+          minimum: 0,
+          description: "Which matching element to use when the selector matches multiple inputs (default: 0).",
+        },
+        files: {
+          type: "array",
+          items: { type: "string" },
+          minItems: 1,
+          maxItems: 10,
+          description: "Absolute local file paths to set on the input.",
+        },
+        tabId: { type: "integer", description: "Optional tab ID (defaults to active tab)." },
+      },
+      required: ["files"],
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: false, destructiveHint: true },
+  },
+  {
     name: "browser_fill_form",
     description:
       "Batch-fill multiple form fields (text, email, password, checkbox, radio, select) in a single turn and optionally click a submit button. Ideal for automated login and multi-field forms.",
@@ -514,6 +542,37 @@ export const TOOL_DEFINITIONS = [
     },
     annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: true },
   },
+  {
+    name: "browser_request_takeover",
+    description:
+      "Pause automation and hand control of the browser to the user when human input is required (sign-in, 2FA, CAPTCHA, manual selection). Shows a persistent 'Your Turn · Done' prompt and waits for the user to click Done before resuming. If status is 'waiting_for_user', call again to keep waiting.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        reason: {
+          type: "string",
+          maxLength: 300,
+          description: "Short message telling the user what input is needed before clicking Done.",
+        },
+        tabId: {
+          type: "integer",
+          description: "Optional tab ID to focus for the user (defaults to active agent tab).",
+        },
+        focusTab: {
+          type: "boolean",
+          description: "Bring the target tab and window to focus so the user sees it immediately (default: true).",
+        },
+        waitTimeoutMs: {
+          type: "integer",
+          minimum: 5000,
+          maximum: 55000,
+          description: "Max ms to wait in this call before returning 'waiting_for_user' (default: 45000).",
+        },
+      },
+      additionalProperties: false,
+    },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+  },
 ];
 
 const WORKFLOW_ACTIONS = new Set([
@@ -521,6 +580,7 @@ const WORKFLOW_ACTIONS = new Set([
   "click",
   "type",
   "fill_form",
+  "set_files",
   "select",
   "press_key",
   "scroll",
@@ -591,6 +651,23 @@ export function validateToolCall(name, rawArgs) {
     }
   }
 
+  if (name === "browser_set_files") {
+    if (!args.ref && !args.selector) {
+      throw new Error("browser_set_files requires either 'ref' or 'selector'.");
+    }
+    if (!Array.isArray(args.files) || args.files.length === 0 || args.files.length > 10) {
+      throw new Error("browser_set_files requires 'files' array with 1 to 10 absolute file paths.");
+    }
+    for (const f of args.files) {
+      if (typeof f !== "string" || !f || !(/^(\/|\\\\|[A-Za-z]:[\\/])/.test(f))) {
+        throw new Error(`browser_set_files file paths must be absolute: ${JSON.stringify(f)}`);
+      }
+    }
+    if (args.index !== undefined && (!Number.isInteger(args.index) || args.index < 0)) {
+      throw new Error("browser_set_files 'index' must be a non-negative integer.");
+    }
+  }
+
   if (name === "browser_run_workflow") {
     if (!Array.isArray(args.steps) || args.steps.length === 0 || args.steps.length > 15) {
       throw new Error("browser_run_workflow requires 'steps' array with 1 to 15 items.");
@@ -617,6 +694,27 @@ export function validateToolCall(name, rawArgs) {
     }
     if (args.concurrency !== undefined) {
       args.concurrency = Math.min(Math.max(Math.floor(Number(args.concurrency) || 2), 1), 3);
+    }
+  }
+
+  if (name === "browser_request_takeover") {
+    if (args.reason !== undefined) {
+      if (typeof args.reason !== "string") {
+        throw new Error("browser_request_takeover 'reason' must be a string.");
+      }
+      const trimmed = args.reason.trim();
+      if (trimmed.length > 300) {
+        throw new Error("browser_request_takeover 'reason' must be 300 characters or fewer.");
+      }
+      args.reason = trimmed;
+    }
+    if (args.focusTab !== undefined && typeof args.focusTab !== "boolean") {
+      throw new Error("browser_request_takeover 'focusTab' must be a boolean.");
+    }
+    if (args.waitTimeoutMs !== undefined) {
+      if (!Number.isInteger(args.waitTimeoutMs) || args.waitTimeoutMs < 5000 || args.waitTimeoutMs > 55000) {
+        throw new Error("browser_request_takeover 'waitTimeoutMs' must be an integer between 5000 and 55000.");
+      }
     }
   }
 

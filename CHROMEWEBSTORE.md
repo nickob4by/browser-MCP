@@ -58,7 +58,8 @@ Chinese (Simplified) / English
 | Permission | Type | Justification |
 |------------|------|---------------|
 | `tabs` | permissions | Required to list open tabs, navigate to user-requested HTTP(S) URLs, switch/close tabs, and capture visible tab screenshots. |
-| `scripting` | permissions | Required to read structured interactive elements and perform user-requested clicks, form inputs, and scrolling on authorized HTTP(S) web pages without requesting the privileged debugger permission. |
+| `scripting` | permissions | Required to read structured interactive elements and perform user-requested clicks, form inputs, and scrolling on authorized HTTP(S) web pages. |
+| `debugger` | permissions | Required to assign selected local files to a web page file input. The extension attaches to the target tab for this operation and detaches afterward. |
 | `storage` | permissions | Required to persist user settings (local port, pairing token, safety mode, domain denylist) and local masked activity logs exclusively on the user's device. |
 | `sidePanel` | permissions | Required to display the always-accessible safety control panel containing the Kill Switch, pairing controls, approval prompts, and real-time audit log. |
 | `tabGroups` | permissions | Required to group AI-controlled tabs into a clearly labeled purple `Antigravity` tab group so users can visually distinguish automated tabs at a glance. |

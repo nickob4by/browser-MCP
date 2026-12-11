@@ -82,11 +82,85 @@ function encodeWsFrame(opcode, payloadBuf) {
   return Buffer.concat([header, payload]);
 }
 
+function unmaskPayload(buf, dataStart, payloadLen, mask) {
+  const payload = Buffer.allocUnsafe(payloadLen);
+  const m0 = mask[0];
+  const m1 = mask[1];
+  const m2 = mask[2];
+  const m3 = mask[3];
+  let i = 0;
+  const alignedEnd = payloadLen - 3;
+  for (; i < alignedEnd; i += 4) {
+    const p = dataStart + i;
+    payload[i] = buf[p] ^ m0;
+    payload[i + 1] = buf[p + 1] ^ m1;
+    payload[i + 2] = buf[p + 2] ^ m2;
+    payload[i + 3] = buf[p + 3] ^ m3;
+  }
+  for (; i < payloadLen; i += 1) {
+    payload[i] = buf[dataStart + i] ^ mask[i & 3];
+  }
+  return payload;
+}
+
 function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
-  let buffer = initialHead && initialHead.length > 0 ? Buffer.from(initialHead) : Buffer.alloc(0);
+  const queue = [];
+  let queueBytes = 0;
+  if (initialHead && initialHead.length > 0) {
+    const headBuf = Buffer.from(initialHead);
+    queue.push(headBuf);
+    queueBytes = headBuf.length;
+  }
   let fragOpcode = 0;
   let fragChunks = [];
+  let fragBytes = 0;
   let closed = false;
+
+  const peekByte = (index) => {
+    let remaining = index;
+    for (let i = 0; i < queue.length; i += 1) {
+      const c = queue[i];
+      if (remaining < c.length) return c[remaining];
+      remaining -= c.length;
+    }
+    return 0;
+  };
+
+  const readHeaderUInt16BE = (offset) => (peekByte(offset) << 8) | peekByte(offset + 1);
+
+  const readHeaderBigUInt64BE = (offset) => {
+    const hi =
+      ((peekByte(offset) << 24) >>> 0) +
+      (peekByte(offset + 1) << 16) +
+      (peekByte(offset + 2) << 8) +
+      peekByte(offset + 3);
+    const lo =
+      ((peekByte(offset + 4) << 24) >>> 0) +
+      (peekByte(offset + 5) << 16) +
+      (peekByte(offset + 6) << 8) +
+      peekByte(offset + 7);
+    return (BigInt(hi) << 32n) | BigInt(lo);
+  };
+
+  const flattenAndConsume = (totalNeeded) => {
+    const first = queue[0];
+    if (first.length >= totalNeeded) {
+      if (first.length === totalNeeded) {
+        queue.shift();
+      } else {
+        queue[0] = first.subarray(totalNeeded);
+      }
+      queueBytes -= totalNeeded;
+      return first;
+    }
+    const merged = Buffer.concat(queue, queueBytes);
+    queue.length = 0;
+    if (merged.length > totalNeeded) {
+      queue.push(merged.subarray(totalNeeded));
+    }
+    queueBytes = merged.length - totalNeeded;
+    return merged;
+  };
 
   const sendFrame = (opcode, payload) => {
     if (closed || socket.destroyed) return false;
@@ -122,9 +196,9 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
   pingTimer.unref?.();
 
   const processFrames = () => {
-    while (!closed && buffer.length >= 2) {
-      const b0 = buffer[0];
-      const b1 = buffer[1];
+    while (!closed && queueBytes >= 2) {
+      const b0 = peekByte(0);
+      const b1 = peekByte(1);
       const fin = (b0 & 0x80) !== 0;
       const opcode = b0 & 0x0f;
       const masked = (b1 & 0x80) !== 0;
@@ -139,12 +213,12 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
       let offset = 2;
 
       if (payloadLen === 126) {
-        if (buffer.length < 4) return;
-        payloadLen = buffer.readUInt16BE(2);
+        if (queueBytes < 4) return;
+        payloadLen = readHeaderUInt16BE(2);
         offset = 4;
       } else if (payloadLen === 127) {
-        if (buffer.length < 10) return;
-        const bigLen = buffer.readBigUInt64BE(2);
+        if (queueBytes < 10) return;
+        const bigLen = readHeaderBigUInt64BE(2);
         if (bigLen > BigInt(MAX_FRAME_BYTES)) {
           close(1009, "Message too big");
           return;
@@ -158,15 +232,12 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
         return;
       }
 
-      if (buffer.length < offset + 4 + payloadLen) return;
+      const frameTotalBytes = offset + 4 + payloadLen;
+      if (queueBytes < frameTotalBytes) return;
 
-      const mask = buffer.subarray(offset, offset + 4);
-      const dataStart = offset + 4;
-      const payload = Buffer.allocUnsafe(payloadLen);
-      for (let i = 0; i < payloadLen; i += 1) {
-        payload[i] = buffer[dataStart + i] ^ mask[i & 3];
-      }
-      buffer = buffer.subarray(dataStart + payloadLen);
+      const frameBuf = flattenAndConsume(frameTotalBytes);
+      const mask = frameBuf.subarray(offset, offset + 4);
+      const payload = unmaskPayload(frameBuf, offset + 4, payloadLen, mask);
 
       if (opcode === 0x8) {
         close(1000);
@@ -185,18 +256,20 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
         } else {
           fragOpcode = opcode;
           fragChunks = [payload];
+          fragBytes = payload.length;
         }
       } else if (opcode === 0x0 && fragOpcode) {
-        fragChunks.push(payload);
-        const total = fragChunks.reduce((sum, c) => sum + c.length, 0);
-        if (total > MAX_FRAME_BYTES) {
+        fragBytes += payload.length;
+        if (fragBytes > MAX_FRAME_BYTES) {
           close(1009, "Fragmented message too big");
           return;
         }
+        fragChunks.push(payload);
         if (fin) {
-          const full = Buffer.concat(fragChunks);
+          const full = Buffer.concat(fragChunks, fragBytes);
           const doneOp = fragOpcode;
           fragChunks = [];
+          fragBytes = 0;
           fragOpcode = 0;
           if (doneOp === 0x1) onText(full.toString("utf8"));
         }
@@ -206,8 +279,9 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
 
   socket.on("data", (chunk) => {
     if (closed) return;
-    buffer = buffer.length > 0 ? Buffer.concat([buffer, chunk]) : chunk;
-    if (buffer.length > MAX_FRAME_BYTES + 1024) {
+    queue.push(chunk);
+    queueBytes += chunk.length;
+    if (queueBytes > MAX_FRAME_BYTES + 1024) {
       close(1009, "Buffer limit exceeded");
       return;
     }
@@ -216,7 +290,7 @@ function attachWsFrameParser(socket, initialHead, { onText, onClose }) {
   socket.on("close", () => close(1000));
   socket.on("error", () => close(1006));
 
-  if (buffer.length > 0) processFrames();
+  if (queueBytes > 0) processFrames();
 
   return {
     get closed() {

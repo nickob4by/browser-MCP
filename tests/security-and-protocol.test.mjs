@@ -10,6 +10,7 @@ import { createMcpMessageHandler } from "../server/index.mjs";
 import { forwardRpcToHub, startHubIpcServer } from "../server/hub.mjs";
 import { TOOL_DEFINITIONS, assertSafeHttpUrl, validateToolCall } from "../server/tools-schema.mjs";
 import { ExtensionBridge, validateUpgradeHeaders } from "../server/ws-bridge.mjs";
+import { injectedClearHud, injectedShowHud } from "../extension/background/dom-actions.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, "..");
@@ -410,8 +411,9 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   assert.equal(manifest.manifest_version, 3);
   assert.equal(manifest.action.default_popup, undefined, "Must not define default_popup when using openPanelOnActionClick");
 
+  // NOTE: "debugger" is intentionally allowed — it is used only by
+  // browser_set_files (DOM.setFileInputFiles), attached briefly per call.
   const forbiddenPerms = new Set([
-    "debugger",
     "cookies",
     "downloads",
     "history",
@@ -456,7 +458,7 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   const html = fs.readFileSync(path.join(ROOT, "extension", "sidepanel", "sidepanel.html"), "utf8");
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), false, "Found inline <script> in sidepanel.html");
   assert.equal(/\son[a-z]+\s*=/i.test(html), false, "Found inline event handler attribute in sidepanel.html");
-  assert.equal(TOOL_DEFINITIONS.length, 22, "Expected 22 structured MCP tools");
+  assert.equal(TOOL_DEFINITIONS.length, 24, "Expected 24 structured MCP tools");
   assert.equal(fs.existsSync(path.join(ROOT, "AI_SETUP.md")), true, "Missing AI_SETUP.md");
   assert.equal(fs.existsSync(path.join(ROOT, "skill", "SKILL.md")), true, "Missing skill/SKILL.md");
   assert.equal(fs.existsSync(path.join(ROOT, "docs", "README_EN.md")), true, "Missing English README");
@@ -488,6 +490,9 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   assert.match(html, /id="btn-hub-antigravity"/, "Expected Antigravity hub button in sidepanel.html");
   assert.match(html, /id="btn-hub-opencode"/, "Expected OpenCode hub button in sidepanel.html");
   assert.match(html, /id="btn-hub-codex"/, "Expected Codex hub button in sidepanel.html");
+  assert.match(html, /id="btn-takeover"/, "Expected Take Over button in sidepanel.html");
+  assert.match(html, /id="takeover-card"/, "Expected Take Over card in sidepanel.html");
+  assert.match(html, /id="btn-takeover-done"/, "Expected Take Over Done button in sidepanel.html");
 });
 
 test("Multi-Agent Hub: enforces token auth and forwards concurrent client RPCs", async () => {
@@ -524,11 +529,1093 @@ test("Multi-Agent Hub: enforces token auth and forwards concurrent client RPCs",
     ]);
 
     assert.equal(r1.id, 10);
-    assert.equal(r1.result.tools.length, 22);
+    assert.equal(r1.result.tools.length, 24);
     assert.equal(r2.id, 11);
     assert.deepEqual(r2.result, {});
   } finally {
     await hub.close();
+    await bridge.stop();
+  }
+});
+
+test("WebSocket Bridge: decodes split 64-bit frames, multi-frame chunks, and fragmented payloads", async () => {
+  const token = crypto.randomBytes(32).toString("hex");
+  const validExtId = "abcdefghijklmnopabcdefghijklmnop";
+  const bridge = new ExtensionBridge({ port: 0, token, allowedExtensionId: validExtId });
+  const port = await bridge.start();
+
+  const makeLargeMaskedFrame = (text, { fin = true, opcode = 0x1 } = {}) => {
+    const payload = Buffer.from(text, "utf8");
+    const mask = crypto.randomBytes(4);
+    const len = payload.length;
+    let header;
+    if (len < 126) {
+      header = Buffer.alloc(6);
+      header[0] = (fin ? 0x80 : 0x00) | opcode;
+      header[1] = 0x80 | len;
+      mask.copy(header, 2);
+    } else if (len < 65536) {
+      header = Buffer.alloc(8);
+      header[0] = (fin ? 0x80 : 0x00) | opcode;
+      header[1] = 0x80 | 126;
+      header.writeUInt16BE(len, 2);
+      mask.copy(header, 4);
+    } else {
+      header = Buffer.alloc(14);
+      header[0] = (fin ? 0x80 : 0x00) | opcode;
+      header[1] = 0x80 | 127;
+      header.writeBigUInt64BE(BigInt(len), 2);
+      mask.copy(header, 10);
+    }
+    const masked = Buffer.allocUnsafe(len);
+    for (let i = 0; i < len; i += 1) {
+      masked[i] = payload[i] ^ mask[i & 3];
+    }
+    return Buffer.concat([header, masked]);
+  };
+
+  try {
+    const conn = await openRawUpgrade({ port, origin: `chrome-extension://${validExtId}` });
+    assert.equal(conn.upgraded, true);
+
+    let recvBuf = conn.head || Buffer.alloc(0);
+    let authResolve;
+    const authDone = new Promise((r) => {
+      authResolve = r;
+    });
+
+    conn.socket.on("data", (chunk) => {
+      recvBuf = Buffer.concat([recvBuf, chunk]);
+      const parsed = decodeServerFrames(recvBuf);
+      recvBuf = parsed.remaining;
+      for (const frame of parsed.frames) {
+        if (frame.opcode !== 0x1) continue;
+        const msg = JSON.parse(frame.text);
+        if (msg.type === "auth_ok") {
+          authResolve(msg);
+        } else if (msg.type === "request") {
+          if (msg.id === "1") {
+            // Split a >64KB (64-bit length) frame across 13KB TCP chunks
+            const bigText = "X".repeat(70_000);
+            const frameBytes = makeLargeMaskedFrame(
+              JSON.stringify({ type: "response", id: "1", ok: true, result: { text: bigText } })
+            );
+            for (let i = 0; i < frameBytes.length; i += 13_333) {
+              conn.socket.write(frameBytes.subarray(i, i + 13_333));
+            }
+          } else if (msg.id === "2" || msg.id === "3") {
+            // Coalesce two frames into one write, with id 3 fragmented across two WebSocket frames
+            const f2 = makeLargeMaskedFrame(
+              JSON.stringify({ type: "response", id: "2", ok: true, result: { ok: 2 } })
+            );
+            const f3Json = JSON.stringify({ type: "response", id: "3", ok: true, result: { ok: 3 } });
+            const mid = Math.floor(f3Json.length / 2);
+            const f3a = makeLargeMaskedFrame(f3Json.slice(0, mid), { fin: false, opcode: 0x1 });
+            const f3b = makeLargeMaskedFrame(f3Json.slice(mid), { fin: true, opcode: 0x0 });
+            if (msg.id === "3") {
+              conn.socket.write(Buffer.concat([f2, f3a, f3b]));
+            }
+          }
+        }
+      }
+    });
+
+    conn.socket.write(makeMaskedClientFrame(JSON.stringify({ type: "auth", token, version: "1.3.0" })));
+    await authDone;
+
+    const r1 = await bridge.callExtension("browser_read_page", {});
+    assert.equal(r1.text.length, 70_000);
+
+    const [r2, r3] = await Promise.all([
+      bridge.callExtension("browser_hover", {}),
+      bridge.callExtension("browser_scroll", {}),
+    ]);
+    assert.equal(r2.ok, 2);
+    assert.equal(r3.ok, 3);
+
+    conn.socket.destroy();
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test("Service Worker: skips broadcast when side panel closed, avoids redundant tabGroups.update, and exits waitForTabComplete on tab close", async () => {
+  const token = crypto.randomBytes(32).toString("hex");
+  const bridge = new ExtensionBridge({ port: 0, token });
+  const port = await bridge.start();
+
+  const listeners = {
+    onMessage: null,
+    onUpdated: new Set(),
+    onRemoved: new Set(),
+  };
+  let tabsQueryCount = 0;
+  let tabGroupsQueryCount = 0;
+  let tabGroupsUpdateCount = 0;
+  let scriptCalls = 0;
+
+  const sessionStore = {};
+  const localStore = {};
+  const liveTabs = new Map([
+    [10, { id: 10, windowId: 1, index: 0, active: true, pinned: false, status: "complete", groupId: 77, url: "https://example.com", title: "Ex" }],
+  ]);
+
+  const prevChrome = globalThis.chrome;
+  const prevWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class TestExtWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(rawUrl) {
+      super();
+      this.readyState = 0;
+      const u = new URL(rawUrl);
+      let recvBuf = Buffer.alloc(0);
+      openRawUpgrade({
+        port: Number(u.port),
+        host: u.host,
+        origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        urlPath: u.pathname,
+      }).then(({ upgraded, socket, head }) => {
+        if (!upgraded) {
+          this.readyState = 3;
+          this.dispatchEvent(new Event("error"));
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "Rejected" }));
+          return;
+        }
+        this._socket = socket;
+        if (head && head.length > 0) recvBuf = Buffer.from(head);
+        socket.on("data", (chunk) => {
+          recvBuf = Buffer.concat([recvBuf, chunk]);
+          const parsed = decodeServerFrames(recvBuf);
+          recvBuf = parsed.remaining;
+          for (const frame of parsed.frames) {
+            if (frame.opcode === 0x1) {
+              this.dispatchEvent(Object.assign(new Event("message"), { data: frame.text }));
+            }
+          }
+        });
+        socket.on("close", () => {
+          this.readyState = 3;
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1000, reason: "" }));
+        });
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(text) {
+      this._socket?.write(makeMaskedClientFrame(String(text)));
+    }
+    close() {
+      this.readyState = 3;
+      try {
+        const mask = crypto.randomBytes(4);
+        this._socket?.write(Buffer.from([0x88, 0x80, mask[0], mask[1], mask[2], mask[3]]));
+      } catch {}
+      this._socket?.end();
+      this._socket?.destroy();
+    }
+  };
+  globalThis.chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ name: "Browser MCP", version: "1.3.0" }),
+      getContexts: async () => [], // Side panel closed
+      sendMessage: async () => {},
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { listeners.onMessage = fn; } },
+    },
+    sidePanel: { setPanelBehavior: async () => {} },
+    action: {
+      setIcon: async () => {},
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setBadgeTextColor: async () => {},
+      setTitle: async () => {},
+    },
+    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: () => {} } },
+    storage: {
+      local: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...localStore }),
+        set: async (patch) => { Object.assign(localStore, patch); },
+      },
+      session: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...sessionStore }),
+        set: async (patch) => { Object.assign(sessionStore, patch); },
+      },
+    },
+    windows: {
+      getLastFocused: async () => ({ id: 1, tabs: Array.from(liveTabs.values()) }),
+    },
+    tabs: {
+      query: async () => { tabsQueryCount += 1; return Array.from(liveTabs.values()); },
+      get: async (id) => {
+        const t = liveTabs.get(id);
+        if (!t) throw new Error(`No tab ${id}`);
+        return t;
+      },
+      create: async ({ url, active }) => {
+        const t = { id: 11, windowId: 1, index: 1, active: Boolean(active), pinned: false, status: "loading", groupId: -1, url };
+        liveTabs.set(11, t);
+        return t;
+      },
+      remove: async (ids) => {
+        for (const id of Array.isArray(ids) ? ids : [ids]) liveTabs.delete(id);
+      },
+      group: async () => 77,
+      onUpdated: {
+        addListener: (fn) => listeners.onUpdated.add(fn),
+        removeListener: (fn) => listeners.onUpdated.delete(fn),
+      },
+      onRemoved: {
+        addListener: (fn) => listeners.onRemoved.add(fn),
+        removeListener: (fn) => listeners.onRemoved.delete(fn),
+      },
+    },
+    tabGroups: {
+      get: async (id) => (id === 77 ? { id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true } : null),
+      query: async () => {
+        tabGroupsQueryCount += 1;
+        return [{ id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true }];
+      },
+      update: async () => { tabGroupsUpdateCount += 1; },
+    },
+    scripting: {
+      executeScript: async () => {
+        scriptCalls += 1;
+        return [{ result: { matched: true, url: "https://example.com", title: "Ex" } }];
+      },
+    },
+  };
+
+  const sendToSw = (msg) =>
+    new Promise((resolve) => {
+      listeners.onMessage(msg, {}, resolve);
+    });
+
+  try {
+    await import(`../extension/background/service-worker.js?test=${Date.now()}`);
+    const connRes = await sendToSw({
+      type: "CONNECT_HUB",
+      hubId: "antigravity",
+      payload: { token, port, autoConnect: false },
+    });
+    assert.equal(connRes.ok, true);
+
+    // Wait briefly for WebSocket auth_ok handshake
+    const deadline = Date.now() + 2000;
+    while (!bridge.getStatus().connected && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(bridge.getStatus().connected, true);
+
+    const tabsQueriesBefore = tabsQueryCount;
+    const waitRes = await bridge.callExtension("browser_wait_for", { tabId: 10, selector: "#done", timeoutMs: 2000 });
+    assert.equal(waitRes.ok, true);
+    assert.equal(scriptCalls, 1);
+    assert.equal(tabGroupsUpdateCount, 0, "Should not call tabGroups.update when group settings already match");
+
+    // Give post-response appendAuditLog a tick to finish
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(tabsQueryCount, tabsQueriesBefore, "broadcastState should skip tabs.query when side panel is closed");
+
+    // Verify open_tab settles immediately (not waiting 20s) when tab is closed mid-load
+    const openStart = Date.now();
+    setTimeout(() => {
+      liveTabs.delete(11);
+      for (const fn of listeners.onRemoved) fn(11);
+    }, 30);
+    await assert.rejects(
+      () => bridge.callExtension("browser_open_tab", { url: "https://example.com/slow" }, { timeoutMs: 5000 }),
+      /closed before loading/
+    );
+    assert.ok(Date.now() - openStart < 1000, "waitForTabComplete should abort promptly on tab close");
+
+    const disc1 = await sendToSw({ type: "DISCONNECT_ALL" });
+    assert.equal(disc1.ok, true, `DISCONNECT_ALL failed: ${disc1.error}`);
+  } finally {
+    if (prevWebSocket === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = prevWebSocket;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    await bridge.stop();
+  }
+});
+
+test("Takeover Schema & MCP Handler: validates browser_request_takeover args and uses 70s bridge timeout", async () => {
+  const def = TOOL_DEFINITIONS.find((t) => t.name === "browser_request_takeover");
+  assert.ok(def, "browser_request_takeover should be registered in TOOL_DEFINITIONS");
+  assert.equal(def.annotations?.readOnlyHint, true);
+
+  const valid = validateToolCall("browser_request_takeover", {
+    reason: "  Sign in and complete 2FA  ",
+    tabId: 5,
+    focusTab: true,
+    waitTimeoutMs: 45_000,
+  });
+  assert.equal(valid.reason, "Sign in and complete 2FA");
+  assert.equal(valid.tabId, 5);
+  assert.equal(valid.focusTab, true);
+  assert.equal(valid.waitTimeoutMs, 45_000);
+
+  assert.throws(
+    () => validateToolCall("browser_request_takeover", { reason: "x".repeat(301) }),
+    /300/
+  );
+  assert.throws(
+    () => validateToolCall("browser_request_takeover", { waitTimeoutMs: 1000 }),
+    /waitTimeoutMs/
+  );
+  assert.throws(
+    () => validateToolCall("browser_request_takeover", { waitTimeoutMs: 90_000 }),
+    /waitTimeoutMs/
+  );
+  assert.throws(
+    () => validateToolCall("browser_request_takeover", { focusTab: "yes" }),
+    /focusTab/
+  );
+
+  const calls = [];
+  const fakeBridge = {
+    getStatus: () => ({ connected: true }),
+    callExtension: async (tool, args, opts) => {
+      calls.push({ tool, args, opts });
+      if (calls.length === 1) {
+        return { ok: true, status: "waiting_for_user", reason: args.reason, tabId: 5, elapsedMs: 45_000 };
+      }
+      return { ok: true, status: "done", resumed: true, tabId: 5, url: "https://example.com/app", title: "App" };
+    },
+  };
+
+  const handler = createMcpMessageHandler({ bridge: fakeBridge });
+  const initRes = await handler({ jsonrpc: "2.0", id: 1, method: "initialize", params: {} });
+  assert.match(initRes.result.instructions, /browser_request_takeover/);
+
+  const waitRes = await handler({
+    jsonrpc: "2.0",
+    id: 2,
+    method: "tools/call",
+    params: { name: "browser_request_takeover", arguments: { reason: "Login", waitTimeoutMs: 45_000 } },
+  });
+  assert.equal(calls[0].opts?.timeoutMs, 70_000);
+  assert.equal(JSON.parse(waitRes.result.content[0].text).status, "waiting_for_user");
+
+  const doneRes = await handler({
+    jsonrpc: "2.0",
+    id: 3,
+    method: "tools/call",
+    params: { name: "browser_request_takeover", arguments: { reason: "Login", waitTimeoutMs: 45_000 } },
+  });
+  assert.equal(JSON.parse(doneRes.result.content[0].text).status, "done");
+  assert.equal(JSON.parse(doneRes.result.content[0].text).resumed, true);
+});
+
+test("HUD: injectedShowHud supports Take Over / Done modes and disables Esc abort during Take Over", async () => {
+  const prevDocument = globalThis.document;
+  const prevWindow = globalThis.window;
+  const prevChrome = globalThis.chrome;
+  const sentMessages = [];
+  const winListeners = new Map();
+  const byId = new Map();
+
+  const makeEl = (tag) => {
+    const el = {
+      tagName: tag.toUpperCase(),
+      _id: "",
+      get id() {
+        return this._id;
+      },
+      set id(v) {
+        this._id = v;
+        if (v) byId.set(v, this);
+      },
+      className: "",
+      textContent: "",
+      type: "",
+      style: {},
+      children: [],
+      listeners: new Map(),
+      shadowRoot: null,
+      append(...nodes) {
+        this.children.push(...nodes);
+      },
+      appendChild(node) {
+        this.children.push(node);
+        return node;
+      },
+      attachShadow() {
+        const root = makeEl("shadow-root");
+        this.shadowRoot = root;
+        return root;
+      },
+      addEventListener(evt, fn) {
+        if (!this.listeners.has(evt)) this.listeners.set(evt, []);
+        this.listeners.get(evt).push(fn);
+      },
+      click() {
+        for (const fn of this.listeners.get("click") || []) {
+          fn({ preventDefault() {}, stopPropagation() {} });
+        }
+      },
+      remove() {
+        if (this._id) byId.delete(this._id);
+      },
+    };
+    return el;
+  };
+
+  const docEl = makeEl("html");
+  globalThis.document = {
+    documentElement: docEl,
+    body: docEl,
+    getElementById: (id) => byId.get(id) || null,
+    createElement: (tag) => makeEl(tag),
+  };
+  globalThis.window = {
+    addEventListener: (evt, fn) => {
+      if (!winListeners.has(evt)) winListeners.set(evt, new Set());
+      winListeners.get(evt).add(fn);
+    },
+    removeEventListener: (evt, fn) => {
+      winListeners.get(evt)?.delete(fn);
+    },
+    dispatchKeydown: (key) => {
+      for (const fn of winListeners.get("keydown") || []) fn({ key });
+    },
+  };
+  globalThis.chrome = {
+    runtime: {
+      sendMessage: async (msg) => {
+        sentMessages.push(msg);
+      },
+    },
+  };
+
+  try {
+    // Active mode: shows Take Over + Stop, Esc aborts
+    injectedShowHud({ mode: "active", action: "Click e3", agentLabel: "Antigravity" });
+    const host = byId.get("__chrome_mcp_pilot_hud__");
+    assert.ok(host, "HUD host should be mounted");
+    assert.ok(host.__mcpTakeoverBtn, "Active HUD should expose Take Over button");
+    assert.ok(host.__mcpDoneBtn, "HUD should prepare Done button");
+    assert.ok(host.__mcpTimer, "Active HUD should set auto-fade timer");
+
+    // Clicking Take Over sends HUD_TAKEOVER and transitions to takeover mode
+    host.__mcpTakeoverBtn.click();
+    assert.deepEqual(sentMessages[0], { type: "HUD_TAKEOVER" });
+    assert.equal(host.__mcpMode, "takeover");
+
+    // Explicit takeover mode call: no fade timer, Esc does NOT abort
+    injectedShowHud({ mode: "takeover", reason: "Enter 2FA code", agentLabel: "Antigravity" });
+    assert.equal(host.__mcpMode, "takeover");
+    assert.equal(host.__mcpAction.textContent, "Enter 2FA code");
+    globalThis.window.dispatchKeydown("Escape");
+    assert.equal(
+      sentMessages.some((m) => m.type === "HUD_ABORT"),
+      false,
+      "Escape must not abort AI while user is in Take Over mode"
+    );
+
+    // Clicking Done sends HUD_TAKEOVER_DONE and clears HUD
+    host.__mcpDoneBtn.click();
+    assert.deepEqual(sentMessages[sentMessages.length - 1], { type: "HUD_TAKEOVER_DONE" });
+    assert.equal(globalThis.document.getElementById("__chrome_mcp_pilot_hud__"), null);
+
+    // Active mode Esc still aborts normally
+    injectedShowHud({ mode: "active", action: "Type", agentLabel: "Antigravity" });
+    globalThis.window.dispatchKeydown("Escape");
+    assert.equal(sentMessages[sentMessages.length - 1].type, "HUD_ABORT");
+    injectedClearHud();
+  } finally {
+    if (prevDocument === undefined) delete globalThis.document;
+    else globalThis.document = prevDocument;
+    if (prevWindow === undefined) delete globalThis.window;
+    else globalThis.window = prevWindow;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+  }
+});
+
+test("Service Worker: Take Over pauses softly without disconnecting, re-injects on navigation, and resumes on Done", async () => {
+  const token = crypto.randomBytes(32).toString("hex");
+  const bridge = new ExtensionBridge({ port: 0, token });
+  const port = await bridge.start();
+
+  const listeners = {
+    onMessage: null,
+    onUpdated: new Set(),
+    onRemoved: new Set(),
+  };
+  const hudCalls = [];
+  const badgeUpdates = [];
+  const sessionStore = {};
+  const localStore = {};
+  const liveTabs = new Map([
+    [10, { id: 10, windowId: 1, index: 0, active: false, pinned: false, status: "complete", groupId: 77, url: "https://example.com/login", title: "Login" }],
+  ]);
+
+  const prevChrome = globalThis.chrome;
+  const prevWebSocket = globalThis.WebSocket;
+  globalThis.WebSocket = class TestTakeoverWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(rawUrl) {
+      super();
+      this.readyState = 0;
+      const u = new URL(rawUrl);
+      let recvBuf = Buffer.alloc(0);
+      openRawUpgrade({
+        port: Number(u.port),
+        host: u.host,
+        origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        urlPath: u.pathname,
+      }).then(({ upgraded, socket, head }) => {
+        if (!upgraded) {
+          this.readyState = 3;
+          this.dispatchEvent(new Event("error"));
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "Rejected" }));
+          return;
+        }
+        this._socket = socket;
+        if (head && head.length > 0) recvBuf = Buffer.from(head);
+        socket.on("data", (chunk) => {
+          recvBuf = Buffer.concat([recvBuf, chunk]);
+          const parsed = decodeServerFrames(recvBuf);
+          recvBuf = parsed.remaining;
+          for (const frame of parsed.frames) {
+            if (frame.opcode === 0x1) {
+              this.dispatchEvent(Object.assign(new Event("message"), { data: frame.text }));
+            }
+          }
+        });
+        socket.on("close", () => {
+          this.readyState = 3;
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1000, reason: "" }));
+        });
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(text) {
+      this._socket?.write(makeMaskedClientFrame(String(text)));
+    }
+    close() {
+      this.readyState = 3;
+      try {
+        const mask = crypto.randomBytes(4);
+        this._socket?.write(Buffer.from([0x88, 0x80, mask[0], mask[1], mask[2], mask[3]]));
+      } catch {}
+      this._socket?.end();
+      this._socket?.destroy();
+    }
+  };
+
+  globalThis.chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ name: "Browser MCP", version: "1.3.0" }),
+      getContexts: async () => [],
+      sendMessage: async () => {},
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { listeners.onMessage = fn; } },
+    },
+    sidePanel: { setPanelBehavior: async () => {} },
+    action: {
+      setIcon: async () => {},
+      setBadgeText: async (b) => { badgeUpdates.push(b.text); },
+      setBadgeBackgroundColor: async () => {},
+      setBadgeTextColor: async () => {},
+      setTitle: async () => {},
+    },
+    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: () => {} } },
+    storage: {
+      local: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...localStore }),
+        set: async (patch) => { Object.assign(localStore, patch); },
+      },
+      session: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...sessionStore }),
+        set: async (patch) => { Object.assign(sessionStore, patch); },
+      },
+    },
+    windows: {
+      getLastFocused: async () => ({ id: 1, tabs: Array.from(liveTabs.values()) }),
+      update: async () => ({ id: 1 }),
+    },
+    tabs: {
+      query: async () => Array.from(liveTabs.values()),
+      get: async (id) => {
+        const t = liveTabs.get(id);
+        if (!t) throw new Error(`No tab ${id}`);
+        return t;
+      },
+      update: async (id, patch) => {
+        const t = liveTabs.get(id);
+        Object.assign(t, patch);
+        return t;
+      },
+      group: async () => 77,
+      onUpdated: {
+        addListener: (fn) => listeners.onUpdated.add(fn),
+        removeListener: (fn) => listeners.onUpdated.delete(fn),
+      },
+      onRemoved: {
+        addListener: (fn) => listeners.onRemoved.add(fn),
+        removeListener: (fn) => listeners.onRemoved.delete(fn),
+      },
+    },
+    tabGroups: {
+      get: async (id) => (id === 77 ? { id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true } : null),
+      query: async () => [{ id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true }],
+      update: async () => {},
+    },
+    scripting: {
+      executeScript: async ({ target, func, args }) => {
+        if (func === injectedShowHud) {
+          hudCalls.push({ tabId: target.tabId, payload: args?.[0] });
+          return [{ result: undefined }];
+        }
+        return [{ result: { matched: true, url: liveTabs.get(target.tabId)?.url || "", title: "OK" } }];
+      },
+    },
+  };
+
+  const sendToSw = (msg) =>
+    new Promise((resolve) => {
+      listeners.onMessage(msg, {}, resolve);
+    });
+
+  try {
+    await import(`../extension/background/service-worker.js?takeover=${Date.now()}`);
+    const connRes = await sendToSw({
+      type: "CONNECT_HUB",
+      hubId: "antigravity",
+      payload: { token, port, autoConnect: false },
+    });
+    assert.equal(connRes.ok, true);
+
+    const deadline = Date.now() + 2000;
+    while (!bridge.getStatus().connected && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 15));
+    }
+    assert.equal(bridge.getStatus().connected, true);
+
+    // 1. Slice expiry returns waiting_for_user without erroring and keeps bridge connected
+    const sliceRes = await bridge.callExtension("browser_request_takeover", {
+      reason: "Sign in with SSO",
+      tabId: 10,
+      waitTimeoutMs: 80,
+    });
+    assert.equal(sliceRes.ok, true);
+    assert.equal(sliceRes.status, "waiting_for_user");
+    assert.equal(liveTabs.get(10).active, true);
+    assert.equal(bridge.getStatus().connected, true);
+    assert.equal(badgeUpdates.includes("||"), true);
+    assert.equal(hudCalls.some((c) => c.payload?.mode === "takeover" && c.payload?.reason === "Sign in with SSO"), true);
+
+    // 2. browser_status reports active takeover
+    const statusRes = await bridge.callExtension("browser_status", {});
+    assert.equal(statusRes.takeover?.active, true);
+    assert.equal(statusRes.takeover?.reason, "Sign in with SSO");
+
+    // 3. Full-page navigation while takeover active re-injects takeover HUD
+    const beforeReinject = hudCalls.length;
+    liveTabs.get(10).url = "https://sso.example.com/2fa";
+    for (const fn of listeners.onUpdated) {
+      await fn(10, { status: "complete" }, liveTabs.get(10));
+    }
+    await new Promise((r) => setTimeout(r, 20));
+    assert.ok(hudCalls.length > beforeReinject, "Navigation during takeover should re-inject HUD");
+    assert.equal(hudCalls[hudCalls.length - 1].payload?.mode, "takeover");
+
+    // 4. Second wait slice resolves immediately as done when user clicks Done
+    setTimeout(() => {
+      void sendToSw({ type: "HUD_TAKEOVER_DONE" });
+    }, 40);
+    const doneRes = await bridge.callExtension("browser_request_takeover", {
+      reason: "Sign in with SSO",
+      tabId: 10,
+      waitTimeoutMs: 2000,
+    });
+    assert.equal(doneRes.ok, true);
+    assert.equal(doneRes.status, "done");
+    assert.equal(doneRes.resumed, true);
+    assert.equal(doneRes.url, "https://sso.example.com/2fa");
+
+    // 5. User-initiated HUD_TAKEOVER mid-session pauses next tool without killing bridge and resumes on Done
+    await sendToSw({ type: "HUD_TAKEOVER" });
+    assert.equal(bridge.getStatus().connected, true);
+    let resumedAt = 0;
+    const toolPromise = bridge.callExtension("browser_wait_for", { tabId: 10, selector: "#app", timeoutMs: 2000 }).then((r) => {
+      resumedAt = Date.now();
+      return r;
+    });
+    const pauseStart = Date.now();
+    await new Promise((r) => setTimeout(r, 70));
+    await sendToSw({ type: "TAKEOVER_DONE" });
+    const waitAfterDone = await toolPromise;
+    assert.equal(waitAfterDone.ok, true);
+    assert.ok(resumedAt - pauseStart >= 60, "Tool should wait until Take Over Done before executing");
+
+    // 6. KILL_SWITCH during active browser_request_takeover rejects cleanly and clears takeover
+    const killWaitPromise = assert.rejects(
+      () => bridge.callExtension("browser_request_takeover", { reason: "Confirm", tabId: 10, waitTimeoutMs: 5000 }),
+      /Kill Switch/
+    );
+    await new Promise((r) => setTimeout(r, 30));
+    await sendToSw({ type: "KILL_SWITCH" });
+    await killWaitPromise;
+    assert.equal(sessionStore.runtimeState?.takeover, null);
+  } finally {
+    await sendToSw({ type: "DISCONNECT_ALL" }).catch(() => {});
+    if (prevWebSocket === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = prevWebSocket;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
+    await bridge.stop();
+  }
+});
+
+test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflows & single tools cleanly, and clears background HUD on disconnect/kill", async () => {
+  const token = crypto.randomBytes(32).toString("hex");
+  const bridge = new ExtensionBridge({ port: 0, token });
+  const port = await bridge.start();
+
+  const listeners = {
+    onMessage: null,
+    onUpdated: new Set(),
+    onRemoved: new Set(),
+  };
+  const hudCalls = [];
+  const clearHudTabs = [];
+  const focusCalls = { tabs: 0, windows: 0 };
+  const sessionStore = {};
+  const localStore = {};
+  const liveTabs = new Map([
+    [5, { id: 5, windowId: 1, index: 0, active: true, pinned: false, status: "complete", groupId: -1, url: "https://user.example.com", title: "User Tab" }],
+    [10, { id: 10, windowId: 1, index: 1, active: false, pinned: false, status: "complete", groupId: 77, url: "https://agent.example.com", title: "Agent Tab" }],
+  ]);
+
+  const prevChrome = globalThis.chrome;
+  const prevWebSocket = globalThis.WebSocket;
+  const prevSetTimeout = globalThis.setTimeout;
+  let compressLongTimers = false;
+
+  globalThis.setTimeout = (fn, ms, ...rest) => {
+    const effectiveMs = compressLongTimers && Number(ms) >= 15_000 ? 20 : ms;
+    return prevSetTimeout(fn, effectiveMs, ...rest);
+  };
+
+  globalThis.WebSocket = class TestEdgeWebSocket extends EventTarget {
+    static CONNECTING = 0;
+    static OPEN = 1;
+    static CLOSING = 2;
+    static CLOSED = 3;
+    constructor(rawUrl) {
+      super();
+      this.readyState = 0;
+      const u = new URL(rawUrl);
+      let recvBuf = Buffer.alloc(0);
+      openRawUpgrade({
+        port: Number(u.port),
+        host: u.host,
+        origin: "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        urlPath: u.pathname,
+      }).then(({ upgraded, socket, head }) => {
+        if (!upgraded) {
+          this.readyState = 3;
+          this.dispatchEvent(new Event("error"));
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1006, reason: "Rejected" }));
+          return;
+        }
+        this._socket = socket;
+        if (head && head.length > 0) recvBuf = Buffer.from(head);
+        socket.on("data", (chunk) => {
+          recvBuf = Buffer.concat([recvBuf, chunk]);
+          const parsed = decodeServerFrames(recvBuf);
+          recvBuf = parsed.remaining;
+          for (const frame of parsed.frames) {
+            if (frame.opcode === 0x1) {
+              this.dispatchEvent(Object.assign(new Event("message"), { data: frame.text }));
+            }
+          }
+        });
+        socket.on("close", () => {
+          this.readyState = 3;
+          this.dispatchEvent(Object.assign(new Event("close"), { code: 1000, reason: "" }));
+        });
+        this.readyState = 1;
+        this.dispatchEvent(new Event("open"));
+      });
+    }
+    send(text) {
+      this._socket?.write(makeMaskedClientFrame(String(text)));
+    }
+    close() {
+      this.readyState = 3;
+      try {
+        const mask = crypto.randomBytes(4);
+        this._socket?.write(Buffer.from([0x88, 0x80, mask[0], mask[1], mask[2], mask[3]]));
+      } catch {}
+      this._socket?.end();
+      this._socket?.destroy();
+    }
+  };
+
+  let slowWaitOnce = false;
+  globalThis.chrome = {
+    runtime: {
+      id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      getManifest: () => ({ name: "Browser MCP", version: "1.3.0" }),
+      getContexts: async () => [],
+      sendMessage: async () => {},
+      onInstalled: { addListener: () => {} },
+      onStartup: { addListener: () => {} },
+      onConnect: { addListener: () => {} },
+      onMessage: { addListener: (fn) => { listeners.onMessage = fn; } },
+    },
+    sidePanel: { setPanelBehavior: async () => {} },
+    action: {
+      setIcon: async () => {},
+      setBadgeText: async () => {},
+      setBadgeBackgroundColor: async () => {},
+      setBadgeTextColor: async () => {},
+      setTitle: async () => {},
+    },
+    alarms: { create: async () => {}, clear: async () => {}, onAlarm: { addListener: () => {} } },
+    storage: {
+      local: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...localStore }),
+        set: async (patch) => { Object.assign(localStore, patch); },
+      },
+      session: {
+        get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...sessionStore }),
+        set: async (patch) => { Object.assign(sessionStore, patch); },
+      },
+    },
+    windows: {
+      getLastFocused: async () => ({ id: 1, tabs: Array.from(liveTabs.values()) }),
+      update: async () => {
+        focusCalls.windows += 1;
+        return { id: 1 };
+      },
+    },
+    tabs: {
+      query: async (q = {}) => {
+        const all = Array.from(liveTabs.values());
+        return q.active ? all.filter((t) => t.active) : all;
+      },
+      get: async (id) => {
+        const t = liveTabs.get(id);
+        if (!t) throw new Error(`No tab ${id}`);
+        return t;
+      },
+      update: async (id, patch) => {
+        const target = liveTabs.get(id);
+        if (patch.active) {
+          focusCalls.tabs += 1;
+          for (const t of liveTabs.values()) t.active = t.id === id;
+        }
+        Object.assign(target, patch);
+        return target;
+      },
+      group: async () => 77,
+      onUpdated: {
+        addListener: (fn) => listeners.onUpdated.add(fn),
+        removeListener: (fn) => listeners.onUpdated.delete(fn),
+      },
+      onRemoved: {
+        addListener: (fn) => listeners.onRemoved.add(fn),
+        removeListener: (fn) => listeners.onRemoved.delete(fn),
+      },
+    },
+    tabGroups: {
+      get: async (id) => (id === 77 ? { id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true } : null),
+      query: async () => [{ id: 77, windowId: 1, title: "antigravity", color: "purple", collapsed: true }],
+      update: async () => {},
+    },
+    scripting: {
+      executeScript: async ({ target, func, args }) => {
+        if (func === injectedShowHud) {
+          hudCalls.push({ tabId: target.tabId, payload: args?.[0] });
+          return [{ result: undefined }];
+        }
+        if (func === injectedClearHud) {
+          clearHudTabs.push(target.tabId);
+          return [{ result: undefined }];
+        }
+        if (slowWaitOnce) {
+          slowWaitOnce = false;
+          await new Promise((r) => prevSetTimeout(r, 60));
+        }
+        return [{ result: { matched: true, url: liveTabs.get(target.tabId)?.url || "", title: "Agent Tab" } }];
+      },
+    },
+  };
+
+  const sendToSw = (msg, sender = {}) =>
+    new Promise((resolve) => {
+      listeners.onMessage(msg, sender, resolve);
+    });
+
+  try {
+    await import(`../extension/background/service-worker.js?edge=${Date.now()}`);
+    await sendToSw({
+      type: "CONNECT_HUB",
+      hubId: "antigravity",
+      payload: { token, port, autoConnect: false },
+    });
+    const deadline = Date.now() + 2000;
+    while (!bridge.getStatus().connected && Date.now() < deadline) {
+      await new Promise((r) => prevSetTimeout(r, 15));
+    }
+
+    // 1. Re-calling browser_request_takeover after waiting_for_user does NOT re-focus tab/window
+    await bridge.callExtension("browser_request_takeover", { reason: "Login", tabId: 10, waitTimeoutMs: 60 }, { timeoutMs: 2000 });
+    assert.equal(focusCalls.tabs, 1);
+    assert.equal(focusCalls.windows, 1);
+
+    await bridge.callExtension("browser_request_takeover", { reason: "Login", tabId: 10, waitTimeoutMs: 60 }, { timeoutMs: 2000 });
+    assert.equal(focusCalls.tabs, 1, "Re-wait slice must not steal tab focus again");
+    assert.equal(focusCalls.windows, 1, "Re-wait slice must not steal window focus again");
+
+    // 2. DISCONNECT_ALL clears takeover state & background takeover HUD
+    liveTabs.get(5).active = true;
+    liveTabs.get(10).active = false;
+    clearHudTabs.length = 0;
+    const disc1 = await sendToSw({ type: "DISCONNECT_ALL" });
+    assert.equal(disc1.ok, true, `DISCONNECT_ALL failed: ${disc1.error}`);
+    assert.equal(sessionStore.runtimeState?.takeover, null, "DISCONNECT_ALL must clear takeover state");
+    assert.equal(clearHudTabs.includes(10), true, "DISCONNECT_ALL must clear HUD on background takeover tab");
+    const dOff1 = Date.now() + 2000;
+    while (bridge.getStatus().connected && Date.now() < dOff1) {
+      await new Promise((r) => prevSetTimeout(r, 10));
+    }
+
+    // Reconnect for remaining tests
+    const rec1 = await sendToSw({ type: "CONNECT_HUB", hubId: "antigravity", payload: { token, port, autoConnect: false } });
+    assert.equal(rec1.ok, true, `CONNECT_HUB failed: ${rec1.error}`);
+    const d2 = Date.now() + 2000;
+    while (!bridge.getStatus().connected && Date.now() < d2) {
+      await new Promise((r) => prevSetTimeout(r, 15));
+    }
+
+    // 3. User-initiated HUD_TAKEOVER on tab 5 is NOT hijacked when agent calls browser_request_takeover({})
+    const tab5FocusBefore = focusCalls.tabs;
+    const ht1 = await sendToSw({ type: "HUD_TAKEOVER" }, { tab: liveTabs.get(5) });
+    assert.equal(ht1.ok, true, `HUD_TAKEOVER failed: ${ht1.error}`);
+    const waitUserTab = await bridge.callExtension("browser_request_takeover", { waitTimeoutMs: 60 }, { timeoutMs: 2000 });
+    assert.equal(waitUserTab.status, "waiting_for_user");
+    assert.equal(waitUserTab.tabId, 5, "Must preserve user takeover tabId instead of overwriting with agent tab 10");
+    assert.equal(focusCalls.tabs, tab5FocusBefore, "Must not switch focus away from user's takeover tab");
+
+    // 4. KILL_SWITCH clears HUD on non-active background takeover tab (tab 5 while tab 10 is active)
+    liveTabs.get(5).active = false;
+    liveTabs.get(10).active = true;
+    clearHudTabs.length = 0;
+    await sendToSw({ type: "KILL_SWITCH" });
+    assert.equal(clearHudTabs.includes(5), true, "KILL_SWITCH must clear HUD on non-active takeover tab");
+    const dOff2 = Date.now() + 2000;
+    while (bridge.getStatus().connected && Date.now() < dOff2) {
+      await new Promise((r) => prevSetTimeout(r, 10));
+    }
+
+    // Reconnect
+    await sendToSw({ type: "RELEASE_KILL_SWITCH" });
+    const rec2 = await sendToSw({ type: "CONNECT_HUB", hubId: "antigravity", payload: { token, port, autoConnect: false } });
+    assert.equal(rec2.ok, true, `CONNECT_HUB failed: ${rec2.error}`);
+    const d3 = Date.now() + 2000;
+    while (!bridge.getStatus().connected && Date.now() < d3) {
+      await new Promise((r) => prevSetTimeout(r, 15));
+    }
+
+    // 5. browser_run_workflow mid-workflow Take Over resumes on Done (step 1 -> Take Over -> Done -> step 2)
+    slowWaitOnce = true;
+    const wfResumePromise = bridge.callExtension("browser_run_workflow", {
+      tabId: 10,
+      steps: [
+        { action: "wait_for", params: { selector: "#s1", timeoutMs: 2000 } },
+        { action: "wait_for", params: { selector: "#s2", timeoutMs: 2000 } },
+      ],
+    });
+    await new Promise((r) => prevSetTimeout(r, 20));
+    await sendToSw({ type: "HUD_TAKEOVER" }, { tab: liveTabs.get(10) });
+    await new Promise((r) => prevSetTimeout(r, 50));
+    await sendToSw({ type: "TAKEOVER_DONE" });
+    const wfResumed = await wfResumePromise;
+    assert.equal(wfResumed.ok, true);
+    assert.equal(wfResumed.completedSteps, 2);
+
+    // 6. browser_run_workflow & single-tool paused: true expiry when user holds past inline wait
+    compressLongTimers = true;
+    slowWaitOnce = true;
+    const wfPausedPromise = bridge.callExtension(
+      "browser_run_workflow",
+      {
+        tabId: 10,
+        steps: [
+          { action: "wait_for", params: { selector: "#s1", timeoutMs: 2000 } },
+          { action: "wait_for", params: { selector: "#s2", timeoutMs: 2000 } },
+        ],
+      },
+      { timeoutMs: 5000 }
+    );
+    await new Promise((r) => prevSetTimeout(r, 15));
+    await sendToSw({ type: "HUD_TAKEOVER" }, { tab: liveTabs.get(10) });
+    const wfPaused = await wfPausedPromise;
+    assert.equal(wfPaused.ok, false);
+    assert.equal(wfPaused.paused, true);
+    assert.equal(wfPaused.takeoverActive, true);
+    assert.equal(wfPaused.completedSteps, 1);
+    assert.equal(wfPaused.failedStep, 2);
+    assert.equal(bridge.getStatus().connected, true);
+
+    const singlePaused = await bridge.callExtension(
+      "browser_wait_for",
+      { tabId: 10, selector: "#x", timeoutMs: 2000 },
+      { timeoutMs: 5000 }
+    );
+    assert.equal(singlePaused.ok, false);
+    assert.equal(singlePaused.paused, true);
+    assert.equal(singlePaused.takeoverActive, true);
+    assert.equal(bridge.getStatus().connected, true);
+
+    compressLongTimers = false;
+    await sendToSw({ type: "TAKEOVER_DONE" });
+
+    // 7. In-flight maybeShowHud during HUD_TAKEOVER must not revert HUD back to active mode
+    liveTabs.get(10).status = "loading";
+    hudCalls.length = 0;
+    const navPromise = bridge.callExtension("browser_navigate", { tabId: 10, url: "https://agent.example.com/next" });
+    await new Promise((r) => prevSetTimeout(r, 20));
+    await sendToSw({ type: "HUD_TAKEOVER" }, { tab: liveTabs.get(10) });
+    liveTabs.get(10).status = "complete";
+    for (const fn of listeners.onUpdated) {
+      await fn(10, { status: "complete" }, liveTabs.get(10));
+    }
+    await navPromise;
+    await new Promise((r) => prevSetTimeout(r, 20));
+    assert.equal(
+      hudCalls.some((c) => c.payload?.mode !== "takeover"),
+      false,
+      "maybeShowHud must not overwrite active Take Over HUD with active mode"
+    );
+    await sendToSw({ type: "TAKEOVER_DONE" });
+  } finally {
+    compressLongTimers = false;
+    globalThis.setTimeout = prevSetTimeout;
+    await sendToSw({ type: "DISCONNECT_ALL" }).catch(() => {});
+    if (prevWebSocket === undefined) delete globalThis.WebSocket;
+    else globalThis.WebSocket = prevWebSocket;
+    if (prevChrome === undefined) delete globalThis.chrome;
+    else globalThis.chrome = prevChrome;
     await bridge.stop();
   }
 });

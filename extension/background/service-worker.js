@@ -25,6 +25,7 @@ import {
   injectedShowHud,
   injectedSnapshot,
   injectedType,
+  injectedWaitForSlice,
 } from "./dom-actions.js";
 
 const DEFAULT_HUBS = {
@@ -66,6 +67,7 @@ const READ_ONLY_TOOLS = new Set([
   "browser_scroll",
   "browser_wait_for",
   "browser_screenshot",
+  "browser_request_takeover",
 ]);
 
 const BUILTIN_PAYMENT_HOSTS = [
@@ -91,6 +93,7 @@ const MAX_AUDIT_ENTRIES = 200;
 
 const hubSockets = new Map(); // hubId -> { ws, heartbeatTimer }
 const pendingApprovals = new Map();
+const takeoverWaiters = new Set(); // { resolve, reject }
 
 // Synchronous top-level MV3 setup
 chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -197,7 +200,7 @@ async function saveSettings(partial) {
   }
   const next = { ...current, ...sanitized, hubs: nextHubs };
   await chrome.storage.local.set({ settings: next });
-  await broadcastState();
+  await broadcastState({ settings: next });
   return next;
 }
 
@@ -210,6 +213,7 @@ async function getRuntimeState() {
       lastError: "",
       connectedAt: null,
       pendingApproval: null,
+      takeover: null,
       hubs: {},
     },
   });
@@ -283,6 +287,12 @@ async function updateActionBadge(state) {
       await chrome.action.setBadgeBackgroundColor({ color: "#e11d48" });
       await chrome.action.setBadgeTextColor?.({ color: "#ffffff" });
       await chrome.action.setTitle({ title: "Browser MCP · Stopped (Click to resume)" });
+    } else if (state.takeover?.active) {
+      await chrome.action.setIcon({ path: ONLINE_ACTION_ICONS });
+      await chrome.action.setBadgeText({ text: "||" });
+      await chrome.action.setBadgeBackgroundColor({ color: "#d97706" });
+      await chrome.action.setBadgeTextColor?.({ color: "#ffffff" });
+      await chrome.action.setTitle({ title: "Browser MCP · Your Turn (Click Done when ready)" });
     } else if (state.connected) {
       await chrome.action.setIcon({ path: ONLINE_ACTION_ICONS });
       await chrome.action.setBadgeText({ text: "" });
@@ -323,9 +333,9 @@ async function pruneStoredAuditLogs(retentionHoursOverride = null) {
   return pruned;
 }
 
-async function appendAuditLog(entry) {
+async function appendAuditLog(entry, prefetchedSettings = null) {
   const [settings, { auditLogs = [] }] = await Promise.all([
-    getSettings(),
+    prefetchedSettings ? Promise.resolve(prefetchedSettings) : getSettings(),
     chrome.storage.local.get({ auditLogs: [] }),
   ]);
   const next = pruneAuditLogs(
@@ -340,7 +350,7 @@ async function appendAuditLog(entry) {
     settings.auditRetentionHours
   ).slice(0, MAX_AUDIT_ENTRIES);
   await chrome.storage.local.set({ auditLogs: next });
-  await broadcastState();
+  await broadcastState({ settings, auditLogs: next });
 }
 
 function publicSettingsView(settings) {
@@ -490,14 +500,21 @@ async function closeAllAiTabs({ includeGroupTabs = true, reason = "manual" } = {
   return { ok: true, closedCount: closedTabIds.length, closedTabIds };
 }
 
-async function broadcastState() {
+async function broadcastState(prefetched = null) {
   try {
-    const [settings, runtimeState, { auditLogs = [] }, aiTabStats] = await Promise.all([
-      getSettings(),
-      getRuntimeState(),
-      chrome.storage.local.get({ auditLogs: [] }),
+    if (typeof chrome.runtime.getContexts === "function") {
+      const panels = await chrome.runtime.getContexts({ contextTypes: ["SIDE_PANEL"] });
+      if (!panels || panels.length === 0) return;
+    }
+    const [settings, runtimeState, auditStore, aiTabStats] = await Promise.all([
+      prefetched?.settings ? Promise.resolve(prefetched.settings) : getSettings(),
+      prefetched?.runtimeState ? Promise.resolve(prefetched.runtimeState) : getRuntimeState(),
+      prefetched?.auditLogs
+        ? Promise.resolve({ auditLogs: prefetched.auditLogs })
+        : chrome.storage.local.get({ auditLogs: [] }),
       getAiTabStats(),
     ]);
+    const auditLogs = auditStore.auditLogs || [];
     await chrome.runtime.sendMessage({
       type: "STATE_UPDATE",
       settings: publicSettingsView(settings),
@@ -684,27 +701,42 @@ function assertTabAccessible(tab, settings) {
   assertUrlPermitted(tab?.url || "", settings);
 }
 
-async function waitForTabComplete(tabId, timeoutMs = 20_000) {
-  const current = await chrome.tabs.get(tabId).catch(() => null);
-  if (current?.status === "complete") return current;
-
-  return await new Promise((resolve) => {
+function waitForTabComplete(tabId, timeoutMs = 20_000) {
+  return new Promise((resolve) => {
+    let current = null;
     let settled = false;
-    const finish = async () => {
+    const finish = (tab) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       chrome.tabs.onUpdated.removeListener(onUpdated);
-      const latest = await chrome.tabs.get(tabId).catch(() => current);
-      resolve(latest);
+      chrome.tabs.onRemoved.removeListener(onRemoved);
+      resolve(tab);
     };
-    const onUpdated = (updatedId, changeInfo) => {
+    const onUpdated = (updatedId, changeInfo, tab) => {
       if (updatedId === tabId && changeInfo.status === "complete") {
-        void finish();
+        finish(tab);
       }
     };
-    const timer = setTimeout(() => void finish(), timeoutMs);
+    const onRemoved = (removedId) => {
+      if (removedId === tabId) {
+        finish(null);
+      }
+    };
+    const timer = setTimeout(async () => {
+      finish(await chrome.tabs.get(tabId).catch(() => current));
+    }, timeoutMs);
     chrome.tabs.onUpdated.addListener(onUpdated);
+    chrome.tabs.onRemoved.addListener(onRemoved);
+    (async () => {
+      try {
+        const tab = await chrome.tabs.get(tabId);
+        current = tab;
+        if (tab?.status === "complete" && !tab?.pendingUrl) finish(tab);
+      } catch {
+        finish(null);
+      }
+    })();
   });
 }
 
@@ -755,6 +787,86 @@ async function runInTab(tabId, func, args = []) {
   return first.result;
 }
 
+// Set files on an <input type="file"> via CDP DOM.setFileInputFiles.
+// Synthetic DOM events cannot open the native picker or assign files from disk,
+// so this temporarily attaches chrome.debugger (requires the "debugger"
+// permission) and detaches again when done. Shadow-DOM inputs are unreachable
+// via CDP DOM queries and will report "No element matches".
+async function setFilesViaDebugProtocol(tab, args) {
+  const files = Array.isArray(args.files) ? args.files : [];
+  if (!files.length) {
+    throw new Error("browser_set_files requires at least one file path.");
+  }
+  const index = Number.isInteger(args.index) && args.index >= 0 ? args.index : 0;
+  let selector = args.selector || null;
+  if (args.ref) {
+    if (!/^[A-Za-z0-9_-]+$/.test(args.ref)) {
+      throw new Error(`Invalid ref: ${args.ref}`);
+    }
+    selector = `[data-mcp-pilot-ref="${args.ref}"]`;
+  }
+  if (!selector) {
+    throw new Error("browser_set_files requires either 'ref' or 'selector'.");
+  }
+
+  const target = { tabId: tab.id };
+  let attached = false;
+  try {
+    await chrome.debugger.attach(target, "1.3");
+    attached = true;
+  } catch (err) {
+    throw new Error(
+      `Failed to attach debugger (is DevTools already open on this tab?): ${err?.message || err}`,
+    );
+  }
+  try {
+    const send = (method, params = {}) => chrome.debugger.sendCommand(target, method, params);
+    await send("DOM.enable");
+    const doc = await send("DOM.getDocument", { depth: -1 });
+    const rootNodeId = doc?.root?.nodeId;
+    if (!rootNodeId) {
+      throw new Error("DOM.getDocument returned no root node.");
+    }
+    const found = await send("DOM.querySelectorAll", { nodeId: rootNodeId, selector });
+    const nodeIds = found?.nodeIds || [];
+    if (!nodeIds.length) {
+      throw new Error(
+        `No element matches selector "${selector}". Note: elements inside shadow DOM are not reachable via CDP DOM queries.`,
+      );
+    }
+    if (index >= nodeIds.length) {
+      throw new Error(
+        `index ${index} is out of range: selector "${selector}" matched ${nodeIds.length} element(s).`,
+      );
+    }
+    const nodeId = nodeIds[index];
+    const desc = await send("DOM.describeNode", { nodeId });
+    const node = desc?.node;
+    const attrs = node?.attributes || [];
+    let typeAttr = "";
+    for (let i = 0; i + 1 < attrs.length; i += 2) {
+      if (attrs[i] === "type") typeAttr = attrs[i + 1];
+    }
+    if ((node?.nodeName || "").toUpperCase() !== "INPUT" || typeAttr.toLowerCase() !== "file") {
+      throw new Error(
+        `Target element is not an <input type="file"> (got ${node?.nodeName || "?"} type="${typeAttr || "none"}").`,
+      );
+    }
+    await send("DOM.setFileInputFiles", { files, nodeId });
+    return {
+      ok: true,
+      selector,
+      index,
+      nodeId,
+      files: files.map((p) => String(p).split(/[\\/]/).pop()),
+    };
+  } finally {
+    if (attached) {
+      await chrome.debugger.detach(target).catch(() => {});
+    }
+  }
+}
+
 const ANTIGRAVITY_GROUP_TITLE = "AI";
 
 function resolveUiLang(settings) {
@@ -767,38 +879,42 @@ function resolveUiLang(settings) {
   }
 }
 
-async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
-  if (!settings?.autoTabGroup || !Number.isInteger(tabId) || tabId <= 0) return null;
+async function ensureAntigravityTabGroup(tab, settings, agentCtx = null) {
+  const tabId = tab?.id;
+  if (!settings?.autoTabGroup || !Number.isInteger(tabId) || tabId <= 0 || tab.pinned) return null;
   if (!chrome.tabs?.group) return null;
   const groupTitle = agentCtx?.groupTitle || ANTIGRAVITY_GROUP_TITLE;
   const groupColor = agentCtx?.groupColor || "purple";
+  const collapsed = Boolean(settings.backgroundTabs);
   try {
-    const tab = await chrome.tabs.get(tabId);
-    if (!tab || tab.pinned) return null; // Chrome cannot group pinned tabs
-
-    let targetGroupId = null;
-    if (chrome.tabGroups?.query) {
+    let targetGroup = null;
+    if (tab.groupId > 0 && chrome.tabGroups?.get) {
+      const currentGroup = await chrome.tabGroups.get(tab.groupId).catch(() => null);
+      if (currentGroup && currentGroup.windowId === tab.windowId && currentGroup.title === groupTitle) {
+        targetGroup = currentGroup;
+      }
+    }
+    if (!targetGroup && chrome.tabGroups?.query) {
       const groups = await chrome.tabGroups.query({
         windowId: tab.windowId,
         title: groupTitle,
       });
-      if (groups.length > 0) {
-        targetGroupId = groups[0].id;
-      }
+      targetGroup = groups[0];
     }
 
-    if (targetGroupId != null) {
-      if (tab.groupId !== targetGroupId) {
-        await chrome.tabs.group({ groupId: targetGroupId, tabIds: [tabId] });
+    if (targetGroup) {
+      const needsMove = tab.groupId !== targetGroup.id;
+      if (needsMove) {
+        await chrome.tabs.group({ groupId: targetGroup.id, tabIds: [tabId] });
       }
-      if (chrome.tabGroups?.update) {
-        await chrome.tabGroups.update(targetGroupId, {
+      if (chrome.tabGroups?.update && (needsMove || targetGroup.color !== groupColor || targetGroup.collapsed !== collapsed)) {
+        await chrome.tabGroups.update(targetGroup.id, {
           title: groupTitle,
           color: groupColor,
-          collapsed: Boolean(settings.backgroundTabs),
+          collapsed,
         });
       }
-      return targetGroupId;
+      return targetGroup.id;
     }
 
     const newGroupId = await chrome.tabs.group({
@@ -809,7 +925,7 @@ async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
       await chrome.tabGroups.update(newGroupId, {
         title: groupTitle,
         color: groupColor,
-        collapsed: Boolean(settings.backgroundTabs),
+        collapsed,
       });
     }
     return newGroupId;
@@ -820,6 +936,8 @@ async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
 
 async function maybeShowHud(tabId, settings, zhText, enText, agentCtx = null) {
   if (!settings.showHud) return;
+  const state = await getRuntimeState();
+  if (state.takeover?.active || state.killSwitchActive) return;
   const action = enText || zhText;
   try {
     await runInTab(tabId, injectedShowHud, [
@@ -828,19 +946,175 @@ async function maybeShowHud(tabId, settings, zhText, enText, agentCtx = null) {
   } catch {}
 }
 
-async function clearHudOnActiveTabs() {
+async function clearHudOnActiveTabs(extraTabId = null) {
   try {
     const tabs = await chrome.tabs.query({ active: true });
+    const targets = new Map();
+    for (const t of tabs) {
+      if (t.id && isAllowedHttpUrl(t.url)) targets.set(t.id, t);
+    }
+    if (Number.isInteger(extraTabId) && extraTabId > 0 && !targets.has(extraTabId)) {
+      const extra = await chrome.tabs.get(extraTabId).catch(() => null);
+      if (extra?.id && isAllowedHttpUrl(extra.url)) targets.set(extra.id, extra);
+    }
     await Promise.all(
-      tabs
-        .filter((t) => t.id && isAllowedHttpUrl(t.url))
-        .map((t) => runInTab(t.id, injectedClearHud, []).catch(() => {}))
+      Array.from(targets.keys()).map((id) => runInTab(id, injectedClearHud, []).catch(() => {}))
     );
   } catch {}
 }
 
-async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = null } = {}) {
-  const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
+async function maybeShowTakeoverHud(tabId, settings, takeover) {
+  if (!settings?.showHud || !Number.isInteger(tabId) || tabId <= 0) return;
+  try {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab || !isAllowedHttpUrl(tab.url)) return;
+    await runInTab(tabId, injectedShowHud, [
+      {
+        mode: "takeover",
+        reason: takeover?.reason || "Complete your input, then click Done",
+        agentLabel: takeover?.agentLabel || "",
+      },
+    ]);
+  } catch {}
+}
+
+async function enterTakeover({
+  reason = "Complete your input, then click Done",
+  tabId = null,
+  tabUrl = "",
+  agentLabel = "",
+  requestedBy = "user",
+  focusTab = false,
+} = {}) {
+  const [settings, curState] = await Promise.all([getSettings(), getRuntimeState()]);
+  if (curState.killSwitchActive) {
+    throw new Error("Kill Switch is active. Release Kill Switch before starting Take Over.");
+  }
+
+  const prev = curState.takeover;
+  const explicitTabId = Number.isInteger(tabId) && tabId > 0 ? tabId : null;
+  const targetTabId = explicitTabId ?? (prev?.active && Number.isInteger(prev.tabId) && prev.tabId > 0 ? prev.tabId : null);
+
+  let resolvedTab = null;
+  if (targetTabId) {
+    resolvedTab = await chrome.tabs.get(targetTabId).catch(() => null);
+  }
+  if (!resolvedTab && !prev?.active) {
+    const win = await chrome.windows.getLastFocused({ populate: true }).catch(() => null);
+    resolvedTab = win?.tabs?.find((t) => t.active) || null;
+  }
+
+  if (!prev?.active && focusTab && resolvedTab?.id) {
+    await chrome.tabs.update(resolvedTab.id, { active: true }).catch(() => {});
+    if (resolvedTab.windowId) {
+      await chrome.windows.update(resolvedTab.windowId, { focused: true }).catch(() => {});
+    }
+  }
+
+  const takeover = {
+    active: true,
+    reason: String(reason || prev?.reason || "Complete your input, then click Done").trim().slice(0, 300),
+    tabId: resolvedTab?.id ?? prev?.tabId ?? null,
+    tabUrl: resolvedTab?.url || tabUrl || prev?.tabUrl || "",
+    agentLabel: agentLabel || prev?.agentLabel || "",
+    requestedBy: prev?.active ? prev.requestedBy : requestedBy,
+    startedAt: prev?.active ? prev.startedAt : new Date().toISOString(),
+  };
+
+  await updateRuntimeState({ takeover });
+  if (takeover.tabId) {
+    await maybeShowTakeoverHud(takeover.tabId, settings, takeover);
+  }
+  if (!prev?.active) {
+    await appendAuditLog({
+      agent: takeover.agentLabel || undefined,
+      tool: "TAKEOVER_START",
+      ok: true,
+      tabId: takeover.tabId,
+      url: takeover.tabUrl,
+      args: { requestedBy: takeover.requestedBy, reason: takeover.reason },
+    }, settings);
+  }
+  return takeover;
+}
+
+async function releaseTakeover(source = "user") {
+  const cur = await getRuntimeState();
+  const prevTakeover = cur.takeover;
+  await updateRuntimeState({ takeover: null });
+
+  for (const waiter of Array.from(takeoverWaiters)) {
+    takeoverWaiters.delete(waiter);
+    waiter.resolve({ done: true, source });
+  }
+
+  await clearHudOnActiveTabs(prevTakeover?.tabId ?? null);
+  if (prevTakeover?.active) {
+    await appendAuditLog({
+      agent: prevTakeover.agentLabel || undefined,
+      tool: "TAKEOVER_DONE",
+      ok: true,
+      tabId: prevTakeover.tabId ?? null,
+      url: prevTakeover.tabUrl || "",
+      args: { source },
+    });
+  }
+  return { ok: true, wasActive: Boolean(prevTakeover?.active) };
+}
+
+async function waitForTakeoverRelease(timeoutMs) {
+  const cur = await getRuntimeState();
+  if (!cur.takeover?.active) {
+    return { done: true };
+  }
+  return await new Promise((resolve, reject) => {
+    const waiter = {};
+    const timer = setTimeout(() => {
+      takeoverWaiters.delete(waiter);
+      resolve({ done: false, timedOut: true });
+    }, timeoutMs);
+    waiter.resolve = (val) => {
+      clearTimeout(timer);
+      takeoverWaiters.delete(waiter);
+      resolve(val);
+    };
+    waiter.reject = (err) => {
+      clearTimeout(timer);
+      takeoverWaiters.delete(waiter);
+      reject(err);
+    };
+    takeoverWaiters.add(waiter);
+  });
+}
+
+async function waitIfTakeoverActive(inlineWaitMs = 20_000) {
+  const cur = await getRuntimeState();
+  if (!cur.takeover?.active) {
+    return { paused: false };
+  }
+  if (inlineWaitMs <= 0) {
+    return { paused: true, takeover: cur.takeover };
+  }
+  const waitRes = await waitForTakeoverRelease(inlineWaitMs);
+  if (waitRes.done) {
+    return { paused: false };
+  }
+  const after = await getRuntimeState();
+  if (!after.takeover?.active) {
+    return { paused: false };
+  }
+  return { paused: true, takeover: after.takeover };
+}
+
+async function executeTool(
+  tool,
+  args = {},
+  { skipApproval = false, agentCtx = null, preloadedSettings = null, skipTouch = false, ensureGroupOnce = true, skipTakeoverWait = false } = {}
+) {
+  const [settings, state] = await Promise.all([
+    preloadedSettings ? Promise.resolve(preloadedSettings) : getSettings(),
+    getRuntimeState(),
+  ]);
 
   if (state.killSwitchActive && tool !== "browser_status") {
     throw new Error("Kill Switch is active. Disable Kill Switch in Antigravity-Chrome Side Panel to resume.");
@@ -873,12 +1147,61 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
       managedAiTabCount: aiTabStats.managedCount,
       aiTabCount: aiTabStats.closeableCount,
       killSwitchActive: state.killSwitchActive,
+      takeover: state.takeover || null,
       denylistCount: settings.denylist.length,
       activeTab: tab ? { tabId: tab.id, title: tab.title, url: tab.url } : null,
     };
   }
 
-  await touchToolActivity();
+  if (tool === "browser_request_takeover") {
+    const startedMs = Date.now();
+    let targetTab = null;
+    if (Number.isInteger(args.tabId) && args.tabId > 0) {
+      targetTab = await resolveTargetTab(args.tabId, agentCtx);
+    } else if (state.takeover?.active && Number.isInteger(state.takeover.tabId) && state.takeover.tabId > 0) {
+      targetTab = await chrome.tabs.get(state.takeover.tabId).catch(() => null);
+    } else if (!state.takeover?.active) {
+      targetTab = await resolveTargetTab(null, agentCtx).catch(() => null);
+    }
+    const reason = String(
+      args.reason || state.takeover?.reason || "Complete your input, then click Done"
+    ).trim();
+    const takeover = await enterTakeover({
+      reason,
+      tabId: targetTab?.id ?? state.takeover?.tabId ?? null,
+      tabUrl: targetTab?.url || state.takeover?.tabUrl || "",
+      agentLabel: agentCtx?.label || state.takeover?.agentLabel || "",
+      requestedBy: "ai",
+      focusTab: !state.takeover?.active && args.focusTab !== false,
+    });
+    const waitMs = Math.min(Math.max(Number(args.waitTimeoutMs) || 45_000, 50), 55_000);
+    const waitRes = await waitForTakeoverRelease(waitMs);
+    if (waitRes.done) {
+      const latestTab = takeover.tabId
+        ? await chrome.tabs.get(takeover.tabId).catch(() => targetTab)
+        : targetTab;
+      return {
+        ok: true,
+        status: "done",
+        resumed: true,
+        tabId: latestTab?.id ?? takeover.tabId ?? null,
+        title: latestTab?.title || "",
+        url: latestTab?.url || "",
+      };
+    }
+    return {
+      ok: true,
+      status: "waiting_for_user",
+      reason: takeover.reason,
+      tabId: takeover.tabId,
+      elapsedMs: Date.now() - startedMs,
+      nextAction: "User is still completing input. Call browser_request_takeover again to continue waiting until the user clicks Done.",
+    };
+  }
+
+  if (!skipTouch && settings.idleCloseMinutes > 0) {
+    void touchToolActivity();
+  }
 
   if (tool === "browser_list_tabs") {
     const queryOpts = args.currentWindowOnly ? { currentWindow: true } : {};
@@ -905,6 +1228,20 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
           Boolean(matchesPaymentGuard(t.url, settings)),
       })),
     };
+  }
+
+  if (!skipTakeoverWait && tool !== "browser_run_workflow") {
+    const pauseCheck = await waitIfTakeoverActive(20_000);
+    if (pauseCheck.paused) {
+      return {
+        ok: false,
+        paused: true,
+        takeoverActive: true,
+        tool,
+        reason: pauseCheck.takeover?.reason || "User took over the browser",
+        nextAction: "User took over the browser. Call browser_request_takeover to wait until the user clicks Done, then retry.",
+      };
+    }
   }
 
   // Enforce human approval in "confirm" mode for all state-changing actions
@@ -935,18 +1272,48 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     let lastContentResult = null;
     let lastMeta = { title: baseTab?.title || "", url: baseTab?.url || "" };
 
+    let verifiedGroupTabId = null;
+    const workflowStartedAt = Date.now();
+
     for (let i = 0; i < steps.length; i += 1) {
-      const liveState = await getRuntimeState();
-      if (liveState.killSwitchActive) {
+      const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
+      if (liveState?.killSwitchActive) {
         throw new Error(`Workflow aborted at step #${i + 1} because Kill Switch / Esc stop was triggered.`);
+      }
+      const remainingBudget = Math.max(0, 50_000 - (Date.now() - workflowStartedAt));
+      const pauseCheck = await waitIfTakeoverActive(Math.min(35_000, remainingBudget));
+      if (pauseCheck.paused) {
+        return {
+          ok: false,
+          paused: true,
+          takeoverActive: true,
+          tabId: currentTabId,
+          completedSteps: i,
+          totalSteps: steps.length,
+          failedStep: i + 1,
+          reason: pauseCheck.takeover?.reason || "User took over the browser",
+          nextAction: "User took over the browser. Call browser_request_takeover to wait until the user clicks Done, then resume.",
+          steps: summaries,
+          ...lastMeta,
+        };
       }
       const step = steps[i];
       const subTool = `browser_${step.action}`;
       const subArgs = { ...(step.params || {}), tabId: step.params?.tabId || currentTabId };
 
       try {
-        const res = await executeTool(subTool, subArgs, { skipApproval: true, agentCtx });
-        if (res?.tabId) currentTabId = res.tabId;
+        const res = await executeTool(subTool, subArgs, {
+          skipApproval: true,
+          agentCtx,
+          preloadedSettings: settings,
+          skipTouch: true,
+          skipTakeoverWait: true,
+          ensureGroupOnce: subArgs.tabId !== verifiedGroupTabId || step.action === "open_tab" || step.action === "navigate",
+        });
+        if (res?.tabId) {
+          currentTabId = res.tabId;
+          verifiedGroupTabId = res.tabId;
+        }
         if (res?.url) lastMeta.url = res.url;
         if (res?.title) lastMeta.title = res.title;
 
@@ -1009,6 +1376,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     const concurrency = Math.min(Math.max(Math.floor(Number(args.concurrency) || 2), 1), 3);
     const selector = args.selector || "";
     const results = new Array(urls.length);
+    const batchDeadline = Date.now() + 50_000;
     let cursor = 0;
 
     const worker = async () => {
@@ -1016,16 +1384,28 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
         const idx = cursor;
         cursor += 1;
         const targetUrl = urls[idx];
-        const liveState = await getRuntimeState();
-        if (liveState.killSwitchActive) {
+        const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
+        if (liveState?.killSwitchActive) {
           results[idx] = { url: targetUrl, ok: false, error: "Aborted by Kill Switch." };
           return;
+        }
+        const remainingMs = batchDeadline - Date.now();
+        if (remainingMs < 1500) {
+          results[idx] = { ok: false, url: targetUrl, error: "Batch read time budget exhausted." };
+          continue;
         }
         let createdTab = null;
         try {
           createdTab = await chrome.tabs.create({ url: targetUrl, active: false });
-          await ensureAntigravityTabGroup(createdTab.id, settings, agentCtx);
-          const loaded = await waitForTabComplete(createdTab.id, 18_000);
+          const groupPromise = ensureAntigravityTabGroup(createdTab, settings, agentCtx);
+          const waitBudget = Math.min(18_000, Math.max(1500, remainingMs - 500));
+          const [loaded] = await Promise.all([
+            waitForTabComplete(createdTab.id, waitBudget),
+            groupPromise,
+          ]);
+          if (!loaded) {
+            throw new Error("Tab closed before loading completed.");
+          }
           assertTabAccessible(loaded, settings);
           const extracted = await runInTab(createdTab.id, injectedReadPage, [
             { selector, maxChars, offset: 0 },
@@ -1071,10 +1451,11 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     });
     const prevManaged = await getManagedAiTabIds();
     await saveManagedAiTabIds([...prevManaged, created.id]);
-    await ensureAntigravityTabGroup(created.id, settings, agentCtx);
-    await broadcastState();
+    await ensureAntigravityTabGroup(created, settings, agentCtx);
+    void broadcastState({ settings });
     const finalTab = args.waitForLoad === false ? created : await waitForTabComplete(created.id);
-    await maybeShowHud(finalTab.id, settings, "已打开新标签页", "Opened tab", agentCtx);
+    if (!finalTab) throw new Error("Tab was closed before loading completed.");
+    void maybeShowHud(finalTab.id, settings, "已打开新标签页", "Opened tab", agentCtx);
     return {
       ok: true,
       tabId: finalTab.id,
@@ -1115,41 +1496,47 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
   if (tool === "browser_navigate") {
     assertUrlPermitted(args.url, settings);
 
-    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
+    await ensureAntigravityTabGroup(tab, settings, agentCtx);
     await chrome.tabs.update(tab.id, { url: args.url });
     const finalTab = args.waitForLoad === false ? await chrome.tabs.get(tab.id) : await waitForTabComplete(tab.id);
-    await maybeShowHud(finalTab.id, settings, "正在导航页面", "Navigated page", agentCtx);
+    if (!finalTab) throw new Error("Tab was closed during navigation.");
+    void maybeShowHud(finalTab.id, settings, "正在导航页面", "Navigated page", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || args.url };
   }
 
   if (tool === "browser_go_back") {
-    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
+    await ensureAntigravityTabGroup(tab, settings, agentCtx);
     await chrome.tabs.goBack(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
-    await maybeShowHud(finalTab.id, settings, "已返回上一页", "Navigated back", agentCtx);
+    if (!finalTab) throw new Error("Tab was closed while navigating back.");
+    void maybeShowHud(finalTab.id, settings, "已返回上一页", "Navigated back", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   if (tool === "browser_go_forward") {
-    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
+    await ensureAntigravityTabGroup(tab, settings, agentCtx);
     await chrome.tabs.goForward(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
-    await maybeShowHud(finalTab.id, settings, "已前进下一页", "Navigated forward", agentCtx);
+    if (!finalTab) throw new Error("Tab was closed while navigating forward.");
+    void maybeShowHud(finalTab.id, settings, "已前进下一页", "Navigated forward", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   if (tool === "browser_reload") {
     assertTabAccessible(tab, settings);
-    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
+    await ensureAntigravityTabGroup(tab, settings, agentCtx);
     await chrome.tabs.reload(tab.id, { bypassCache: Boolean(args.bypassCache) });
     const finalTab = await waitForTabComplete(tab.id, 15_000);
-    await maybeShowHud(finalTab.id, settings, "已刷新页面", "Reloaded page", agentCtx);
+    if (!finalTab) throw new Error("Tab was closed during reload.");
+    void maybeShowHud(finalTab.id, settings, "已刷新页面", "Reloaded page", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   // All page-inspection and DOM-interaction tools enforce strict http(s) + denylist check
   assertTabAccessible(tab, settings);
-  await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
+  if (ensureGroupOnce || tab.groupId <= 0) {
+    await ensureAntigravityTabGroup(tab, settings, agentCtx);
+  }
 
   if (tool === "browser_screenshot") {
     if (!tab.active) {
@@ -1162,7 +1549,7 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
       ...(format === "jpeg" ? { quality: Math.min(Math.max(Number(args.quality) || 85, 10), 100) } : {}),
     });
     const base64 = dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
-    await maybeShowHud(tab.id, settings, "已捕获页面截图", "Captured screenshot", agentCtx);
+    void maybeShowHud(tab.id, settings, "已捕获页面截图", "Captured screenshot", agentCtx);
     return {
       ok: true,
       tabId: tab.id,
@@ -1174,61 +1561,68 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
   }
 
   if (tool === "browser_snapshot") {
-    await maybeShowHud(tab.id, settings, "正在分析页面交互元素", "Scanning page structure", agentCtx);
+    void maybeShowHud(tab.id, settings, "正在分析页面交互元素", "Scanning page structure", agentCtx);
     const res = await runInTab(tab.id, injectedSnapshot, [args]);
     return { ok: true, tabId: tab.id, ...res };
   }
 
   if (tool === "browser_read_page") {
-    await maybeShowHud(tab.id, settings, "正在读取页面正文", "Reading page text", agentCtx);
+    void maybeShowHud(tab.id, settings, "正在读取页面正文", "Reading page text", agentCtx);
     const res = await runInTab(tab.id, injectedReadPage, [args]);
     return { ok: true, tabId: tab.id, ...res };
   }
 
   if (tool === "browser_click") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `点击元素 ${target}`, `Click ${target}`, agentCtx);
+    void maybeShowHud(tab.id, settings, `点击元素 ${target}`, `Click ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedClick, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_type") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `正在输入内容 → ${target}`, `Type → ${target}`, agentCtx);
+    void maybeShowHud(tab.id, settings, `正在输入内容 → ${target}`, `Type → ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedType, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_fill_form") {
     const count = args.fields?.length || 0;
-    await maybeShowHud(tab.id, settings, `正在填写表单（${count} 项）`, `Fill form (${count} fields)`, agentCtx);
+    void maybeShowHud(tab.id, settings, `正在填写表单（${count} 项）`, `Fill form (${count} fields)`, agentCtx);
     const res = await runInTab(tab.id, injectedFillForm, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_select") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `选择下拉项 → ${target}`, `Select → ${target}`, agentCtx);
+    void maybeShowHud(tab.id, settings, `选择下拉项 → ${target}`, `Select → ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedSelect, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_press_key") {
-    await maybeShowHud(tab.id, settings, `模拟按键 ${args.key}`, `Key ${args.key}`, agentCtx);
+    void maybeShowHud(tab.id, settings, `模拟按键 ${args.key}`, `Key ${args.key}`, agentCtx);
     const res = await runInTab(tab.id, injectedPressKey, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_hover") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `悬停元素 ${target}`, `Hover ${target}`, agentCtx);
+    void maybeShowHud(tab.id, settings, `悬停元素 ${target}`, `Hover ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedHover, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_scroll") {
-    await maybeShowHud(tab.id, settings, "滚动浏览页面", "Scroll page", agentCtx);
+    void maybeShowHud(tab.id, settings, "滚动浏览页面", "Scroll page", agentCtx);
     const res = await runInTab(tab.id, injectedScroll, [args]);
+    return { ...res, tabId: tab.id };
+  }
+
+  if (tool === "browser_set_files") {
+    const target = args.ref || args.selector;
+    void maybeShowHud(tab.id, settings, `设置上传文件 → ${target}`, `Set files → ${target}`, agentCtx);
+    const res = await setFilesViaDebugProtocol(tab, args);
     return { ...res, tabId: tab.id };
   }
 
@@ -1241,11 +1635,27 @@ async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = n
     const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 10_000, 500), 20_000);
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
-      const check = await runInTab(tab.id, injectedCheckWaitCondition, [args]);
-      if (check?.matched) {
-        return { ok: true, tabId: tab.id, ...check };
+      const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
+      if (liveState?.killSwitchActive) {
+        throw new Error("Wait aborted because Kill Switch / Esc stop was triggered.");
       }
-      await new Promise((r) => setTimeout(r, 250));
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) break;
+      const sliceMs = Math.min(1500, remainingMs);
+      try {
+        const check = await runInTab(tab.id, injectedWaitForSlice, [{ ...args, sliceMs }]);
+        if (check?.matched) {
+          return { ok: true, tabId: tab.id, ...check };
+        }
+      } catch {
+        // Tab may be mid-navigation; verify tab still exists and is permitted before retrying
+        const latestTab = await chrome.tabs.get(tab.id).catch(() => null);
+        if (!latestTab) {
+          throw new Error("Target tab was closed while waiting.");
+        }
+        assertTabAccessible(latestTab, settings);
+        await new Promise((r) => setTimeout(r, Math.min(150, Math.max(20, deadline - Date.now()))));
+      }
     }
     throw new Error(`Wait condition timed out after ${timeoutMs}ms.`);
   }
@@ -1459,12 +1869,29 @@ async function connectAllHubs() {
   return { ok: true };
 }
 
+async function rejectTakeoverWaiters(message) {
+  const hadWaiters = takeoverWaiters.size > 0;
+  for (const waiter of Array.from(takeoverWaiters)) {
+    takeoverWaiters.delete(waiter);
+    waiter.reject(new Error(message));
+  }
+  return hadWaiters;
+}
+
 async function triggerKillSwitch() {
+  const prevTakeoverTabId = (await getRuntimeState()).takeover?.tabId ?? null;
+  const hadPendingApprovals = pendingApprovals.size > 0;
   for (const [, waiter] of pendingApprovals) {
     await waiter.resolve(false);
   }
+  const hadTakeoverWaiters = await rejectTakeoverWaiters(
+    "Takeover aborted because Kill Switch was activated."
+  );
+  if (hadPendingApprovals || hadTakeoverWaiters) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   disconnectBridge("Kill Switch activated");
-  await clearHudOnActiveTabs();
+  await clearHudOnActiveTabs(prevTakeoverTabId);
   await chrome.alarms.clear(RECONNECT_ALARM);
   await saveSettings({ autoConnect: false });
   await updateRuntimeState({
@@ -1472,6 +1899,7 @@ async function triggerKillSwitch() {
     connecting: false,
     killSwitchActive: true,
     pendingApproval: null,
+    takeover: null,
     lastError: "Kill Switch active: local bridge disconnected and all AI actions blocked.",
   });
   await appendAuditLog({
@@ -1510,6 +1938,16 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     await saveManagedAiTabIds(prev.filter((id) => id !== tabId));
     await broadcastState();
   }
+});
+
+chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo?.status !== "complete") return;
+  const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
+  const takeover = state.takeover;
+  if (!takeover?.active || state.killSwitchActive) return;
+  if (takeover.tabId !== null && takeover.tabId !== tabId) return;
+  if (!isAllowedHttpUrl(tab?.url)) return;
+  await maybeShowTakeoverHud(tabId, settings, takeover);
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
@@ -1554,7 +1992,7 @@ chrome.runtime.onConnect.addListener((port) => {
   }
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     try {
       if (message?.type === "GET_STATE") {
@@ -1631,18 +2069,26 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
 
       if (message?.type === "DISCONNECT_HUB") {
         const hubId = message.hubId || "antigravity";
+        const prevTakeover = (await getRuntimeState()).takeover;
         disconnectBridge(hubId, "Disconnected by user");
+        if (hubSockets.size === 0 && prevTakeover?.active) {
+          await rejectTakeoverWaiters("Bridge disconnected by user.");
+          await clearHudOnActiveTabs(prevTakeover.tabId ?? null);
+          await updateRuntimeState({ takeover: null });
+        }
         await setHubRuntime(hubId, { connected: false, connecting: false, lastError: "" });
         sendResponse({ ok: true, hubId });
         return;
       }
 
       if (message?.type === "DISCONNECT" || message?.type === "DISCONNECT_ALL") {
+        const prevTakeoverTabId = (await getRuntimeState()).takeover?.tabId ?? null;
         await saveSettings({ autoConnect: false });
         await chrome.alarms.clear(RECONNECT_ALARM);
+        await rejectTakeoverWaiters("Bridge disconnected by user.");
         disconnectBridge("Disconnected by user");
-        await clearHudOnActiveTabs();
-        await updateRuntimeState({ connected: false, connecting: false, lastError: "", hubs: {} });
+        await clearHudOnActiveTabs(prevTakeoverTabId);
+        await updateRuntimeState({ connected: false, connecting: false, takeover: null, lastError: "", hubs: {} });
         sendResponse({ ok: true });
         return;
       }
@@ -1650,6 +2096,24 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       if (message?.type === "KILL_SWITCH" || message?.type === "HUD_ABORT") {
         await triggerKillSwitch();
         sendResponse({ ok: true });
+        return;
+      }
+
+      if (message?.type === "HUD_TAKEOVER" || message?.type === "TAKEOVER_START") {
+        const takeover = await enterTakeover({
+          reason: message.reason || "Manual takeover · AI paused",
+          tabId: sender?.tab?.id ?? message.tabId ?? null,
+          tabUrl: sender?.tab?.url || "",
+          requestedBy: "user",
+          focusTab: false,
+        });
+        sendResponse({ ok: true, takeover });
+        return;
+      }
+
+      if (message?.type === "HUD_TAKEOVER_DONE" || message?.type === "TAKEOVER_DONE") {
+        const res = await releaseTakeover(message.type === "HUD_TAKEOVER_DONE" ? "hud" : "sidepanel");
+        sendResponse(res);
         return;
       }
 

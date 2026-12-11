@@ -1,7 +1,7 @@
 {
   "name": "antigravity-chrome",
   "version": "1.3.0",
-  "description": "Antigravity-Chrome (反重力 Net.Coffee 优化版) — Zero-dependency, zero-debugger local MCP server & Manifest V3 Chrome extension with token-saving workflows, Antigravity Tab Group & AI tab cap, background mode, domain allowlist/denylist, payment guardrails, and instant Esc/Kill-Switch abort.",
+  "description": "Antigravity-Chrome (反重力 Net.Coffee 优化版) — Zero-dependency local MCP server & Manifest V3 Chrome extension with token-saving workflows, Antigravity Tab Group & AI tab cap, background mode, domain allowlist/denylist, payment guardrails, and instant Esc/Kill-Switch abort.",
   "license": "MIT",
   "type": "module",
   "author": "AIFansX (Net.Coffee)",

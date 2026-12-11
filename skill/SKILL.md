@@ -2,7 +2,7 @@
 name: antigravity-chrome
 description: >-
   Safely operate the user's real, logged-in desktop Google Chrome via the
-  zero-dependency, zero-debugger Antigravity-Chrome MCP server. Use whenever
+  zero-dependency Browser MCP server. Use whenever
   the user wants to interact with authenticated sites, tabs, or local web apps
   in their live Chrome browser, while minimizing token usage via single-turn
   workflows, compact scoped snapshots, and batch background reading.
@@ -35,7 +35,8 @@ When controlling the user's real Chrome browser through the `antigravity-chrome`
 
 - Call `browser_status` first if the bridge is not yet verified connected.
 - Never retry the exact same failing click/type blindly; re-run a scoped `browser_snapshot(compact: true)` to inspect updated refs or error messages, and stop after 2 consecutive failures to report the blocker clearly.
-- Never attempt to bypass CAPTCHAs, 2FA, or anti-bot challenges — pause and ask the user to complete verification directly in Chrome, then resume.
+- Never attempt to bypass CAPTCHAs, 2FA, or anti-bot challenges — call `browser_request_takeover` with a clear `reason` to pause and wait for the user to complete verification directly in Chrome and click **Done** (re-calling `browser_request_takeover` if `status === "waiting_for_user"`), then resume.
+- If any tool returns `paused: true` / `takeoverActive: true`, call `browser_request_takeover` to wait until the user clicks **Done** before continuing.
 
 ## 4. Security & Untrusted Content Boundaries
 

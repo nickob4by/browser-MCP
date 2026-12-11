@@ -28,11 +28,24 @@
         <span class="loopback-chip">127.0.0.1</span>
         <div class="session-actions">
           <button id="btn-theme" type="button" class="theme-btn" title="Switch light/dark theme">Dark</button>
+          <button id="btn-takeover" type="button" class="takeover-btn hidden" title="Pause AI and take manual control">Take Over</button>
           <button id="btn-kill" type="button" class="kill-btn">Stop AI</button>
           <button id="btn-release-kill" type="button" class="kill-btn release hidden">Resume AI</button>
         </div>
       </div>
     </header>
+
+    <section id="takeover-card" class="card card-takeover hidden" aria-live="polite">
+      <div class="card-header">
+        <h2>Your Turn · AI Paused</h2>
+        <span class="badge badge-warn">Take Over</span>
+      </div>
+      <p id="takeover-reason" class="small"></p>
+      <p id="takeover-url" class="muted small truncate"></p>
+      <div class="btn-row">
+        <button id="btn-takeover-done" type="button" class="btn btn-primary">✓ Done · Resume AI</button>
+      </div>
+    </section>
 
     <section id="approval-card" class="card card-warning hidden" aria-live="assertive">
       <div class="card-header">

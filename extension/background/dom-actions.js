@@ -9,28 +9,36 @@
 
 /**
  * Show a sleek Antigravity automation viewport glow border + top-center banner
- * inside an isolated closed Shadow DOM with an instant Stop (Esc) abort control.
+ * inside an isolated closed Shadow DOM with Take Over / Done and Stop controls.
  */
 export function injectedShowHud(payload) {
   const HOST_ID = "__chrome_mcp_pilot_hud__";
   const opts = typeof payload === "string" ? { action: payload } : payload || {};
+  const mode = opts.mode === "takeover" ? "takeover" : "active";
   const action = String(opts.action || "Active");
+  const reason = String(opts.reason || "Complete your input, then click Done");
   const agentLabel = String(opts.agentLabel || "").trim();
-  const bannerTitle = agentLabel ? `Automated by ${agentLabel}` : "Automated by AI";
-  const stopLabel = "■ Stop (Esc)";
+  const activeTitle = agentLabel ? `Automated by ${agentLabel}` : "Automated by AI";
+  const takeoverTitle = agentLabel ? `Your Turn · ${agentLabel} Paused` : "Your Turn · AI Paused";
 
-  const triggerAbort = () => {
-    try {
-      chrome.runtime.sendMessage({ type: "HUD_ABORT" }).catch(() => {});
-    } catch {}
+  const removeHost = () => {
     const currentHost = document.getElementById(HOST_ID);
     if (currentHost) {
       clearTimeout(currentHost.__mcpTimer);
+      currentHost.__mcpTimer = null;
+      currentHost.__mcpActive = false;
       if (currentHost.__mcpEscHandler) {
         window.removeEventListener("keydown", currentHost.__mcpEscHandler, true);
       }
       currentHost.remove();
     }
+  };
+
+  const triggerAbort = () => {
+    try {
+      chrome.runtime.sendMessage({ type: "HUD_ABORT" }).catch(() => {});
+    } catch {}
+    removeHost();
   };
 
   let host = document.getElementById(HOST_ID);
@@ -46,6 +54,7 @@ export function injectedShowHud(payload) {
       "@keyframes agyHudPulse{0%,100%{box-shadow:inset 0 0 0 2px #9588dc,inset 0 0 12px 2px #8772d644;}50%{box-shadow:inset 0 0 0 2px #9c9be9,inset 0 0 18px 3px #8080dd55;}}",
       "@keyframes agyDotBreathe{0%,100%{transform:scale(1);box-shadow:0 0 0 0 rgba(52,211,153,0.75);}50%{transform:scale(1.12);box-shadow:0 0 0 6px rgba(52,211,153,0);}}",
       ".frame{position:fixed;inset:0;pointer-events:none;border-radius:4px;animation:agyHudPulse 2.4s ease-in-out infinite;}",
+      ".frame.takeover{animation:none;box-shadow:inset 0 0 0 2px rgba(245,158,11,0.85),inset 0 0 16px 2px rgba(245,158,11,0.22);}",
       ".pill-wrap{position:fixed;top:10px;inset-inline:8px;display:flex;justify-content:center;pointer-events:none;}",
       ".pill{display:inline-flex;align-items:center;gap:8px;padding:6px 10px 6px 14px;border-radius:999px;" +
         "max-width:100%;box-sizing:border-box;background:rgba(28,29,44,0.95);" +
@@ -53,19 +62,26 @@ export function injectedShowHud(payload) {
         "border:1px solid rgba(171,165,201,0.66);" +
         "box-shadow:0 3px 12px rgba(20,18,34,0.22),inset 0 1px 0 rgba(255,255,255,0.07);" +
         "color:#f8fafc;font:600 12px/1.3 system-ui,-apple-system,'Segoe UI',Roboto,sans-serif;white-space:nowrap;}",
+      ".pill.takeover{border-color:rgba(245,158,11,0.75);box-shadow:0 4px 16px rgba(245,158,11,0.2),inset 0 1px 0 rgba(255,255,255,0.08);}",
       ".orb{width:8px;height:8px;border-radius:50%;background:#34d399;flex-shrink:0;animation:agyDotBreathe 1.8s ease-in-out infinite;}",
+      ".orb.takeover{background:#fbbf24;animation:none;box-shadow:0 0 0 3px rgba(251,191,36,0.25);}",
       ".spark{color:#a78bfa;font-size:13px;line-height:1;}",
+      ".spark.takeover{color:#fbbf24;}",
       ".title{letter-spacing:0.01em;white-space:normal;}",
       ".sep{color:#aaa6bd;}",
-      ".act{color:#c6c6e0;font-weight:500;max-width:190px;overflow:hidden;text-overflow:ellipsis;}",
-      ".stop-btn{flex:none;pointer-events:auto;cursor:pointer;border:1px solid #805466;background:#51323e;" +
-        "color:#ffd2da;font:650 11px/1.2 system-ui,sans-serif;padding:4px 9px;border-radius:999px;margin-left:2px;" +
-        "transition:background 140ms ease,transform 100ms ease;}",
+      ".act{color:#c6c6e0;font-weight:500;max-width:220px;overflow:hidden;text-overflow:ellipsis;}",
+      ".takeover-btn,.done-btn,.stop-btn{flex:none;pointer-events:auto;cursor:pointer;font:650 11px/1.2 system-ui,sans-serif;" +
+        "padding:4px 9px;border-radius:999px;margin-left:2px;transition:background 140ms ease,transform 100ms ease;}",
+      ".takeover-btn{border:1px solid rgba(245,158,11,0.65);background:rgba(120,53,15,0.55);color:#fde68a;}",
+      ".takeover-btn:hover{background:rgba(146,64,14,0.75);}",
+      ".done-btn{border:1px solid rgba(52,211,153,0.72);background:rgba(6,95,70,0.78);color:#d1fae5;}",
+      ".done-btn:hover{background:rgba(4,120,87,0.9);}",
+      ".stop-btn{border:1px solid #805466;background:#51323e;color:#ffd2da;}",
       ".stop-btn:hover{background:#693d4d;}",
-      ".stop-btn:focus-visible{outline:2px solid white;outline-offset:2px;}",
+      ".takeover-btn:focus-visible,.done-btn:focus-visible,.stop-btn:focus-visible{outline:2px solid white;outline-offset:2px;}",
+      ".takeover-btn:active,.done-btn:active,.stop-btn:active{transform:scale(0.95);}",
       "@media(max-width:850px){.orb{display:none;}.act{position:absolute;top:calc(100% + 3px);left:50%;transform:translateX(-50%);max-width:90vw;padding:2px 8px;border-radius:6px;background:#191b2aeb;color:#deddeb;font-size:10px;}}",
       "@media(prefers-reduced-motion:reduce){.orb,.frame{animation:none;}.frame{box-shadow:inset 0 0 0 2px #9689e5,inset 0 0 14px #8477da55;}}",
-      ".stop-btn:active{transform:scale(0.95);}",
     ].join("");
 
     const frame = document.createElement("div");
@@ -94,21 +110,76 @@ export function injectedShowHud(payload) {
     const actEl = document.createElement("span");
     actEl.className = "act";
 
+    const takeoverBtn = document.createElement("button");
+    takeoverBtn.type = "button";
+    takeoverBtn.className = "takeover-btn";
+    takeoverBtn.textContent = "Take Over";
+
+    const doneBtn = document.createElement("button");
+    doneBtn.type = "button";
+    doneBtn.className = "done-btn";
+    doneBtn.textContent = "✓ Done";
+
     const stopBtn = document.createElement("button");
     stopBtn.type = "button";
     stopBtn.className = "stop-btn";
+
+    pill.append(orb, spark, titleEl, sep, actEl, takeoverBtn, doneBtn, stopBtn);
+    pillWrap.appendChild(pill);
+    shadow.append(style, frame, pillWrap);
+
+    const applyState = (nextMode, nextTitle, nextDetail) => {
+      const isTakeover = nextMode === "takeover";
+      host.__mcpMode = nextMode;
+      host.__mcpActive = true;
+      host.style.opacity = "1";
+      frame.className = isTakeover ? "frame takeover" : "frame";
+      pill.className = isTakeover ? "pill takeover" : "pill";
+      orb.className = isTakeover ? "orb takeover" : "orb";
+      spark.className = isTakeover ? "spark takeover" : "spark";
+      spark.textContent = isTakeover ? "✋" : "✦";
+      titleEl.textContent = nextTitle;
+      actEl.textContent = nextDetail;
+      takeoverBtn.style.display = isTakeover ? "none" : "inline-flex";
+      doneBtn.style.display = isTakeover ? "inline-flex" : "none";
+      stopBtn.textContent = isTakeover ? "■ Stop" : "■ Stop (Esc)";
+
+      clearTimeout(host.__mcpTimer);
+      host.__mcpTimer = null;
+      if (!isTakeover) {
+        host.__mcpTimer = setTimeout(() => {
+          host.__mcpActive = false;
+          host.style.opacity = "0";
+        }, 5500);
+      }
+    };
+
+    takeoverBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        chrome.runtime.sendMessage({ type: "HUD_TAKEOVER" }).catch(() => {});
+      } catch {}
+      applyState("takeover", host.__mcpTakeoverTitle || "Your Turn · AI Paused", "Complete your input, then click Done");
+    });
+
+    doneBtn.addEventListener("click", (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      try {
+        chrome.runtime.sendMessage({ type: "HUD_TAKEOVER_DONE" }).catch(() => {});
+      } catch {}
+      removeHost();
+    });
+
     stopBtn.addEventListener("click", (ev) => {
       ev.preventDefault();
       ev.stopPropagation();
       triggerAbort();
     });
 
-    pill.append(orb, spark, titleEl, sep, actEl, stopBtn);
-    pillWrap.appendChild(pill);
-    shadow.append(style, frame, pillWrap);
-
     const escHandler = (ev) => {
-      if (ev.key === "Escape" && host.__mcpActive) {
+      if (ev.key === "Escape" && host.__mcpActive && host.__mcpMode !== "takeover") {
         triggerAbort();
       }
     };
@@ -116,22 +187,22 @@ export function injectedShowHud(payload) {
 
     host.__mcpTitle = titleEl;
     host.__mcpAction = actEl;
+    host.__mcpTakeoverBtn = takeoverBtn;
+    host.__mcpDoneBtn = doneBtn;
     host.__mcpStopBtn = stopBtn;
+    host.__mcpApplyState = applyState;
     host.__mcpEscHandler = escHandler;
     (document.documentElement || document.body)?.appendChild(host);
   }
 
-  if (host.__mcpTitle) host.__mcpTitle.textContent = bannerTitle;
-  if (host.__mcpAction) host.__mcpAction.textContent = action;
-  if (host.__mcpStopBtn) host.__mcpStopBtn.textContent = stopLabel;
-
-  host.__mcpActive = true;
-  host.style.opacity = "1";
-  clearTimeout(host.__mcpTimer);
-  host.__mcpTimer = setTimeout(() => {
-    host.__mcpActive = false;
-    host.style.opacity = "0";
-  }, 5500);
+  host.__mcpTakeoverTitle = takeoverTitle;
+  if (typeof host.__mcpApplyState === "function") {
+    host.__mcpApplyState(
+      mode,
+      mode === "takeover" ? takeoverTitle : activeTitle,
+      mode === "takeover" ? reason : action
+    );
+  }
 }
 
 /**
@@ -141,6 +212,7 @@ export function injectedClearHud() {
   const host = document.getElementById("__chrome_mcp_pilot_hud__");
   if (host) {
     clearTimeout(host.__mcpTimer);
+    host.__mcpTimer = null;
     host.__mcpActive = false;
     if (host.__mcpEscHandler) {
       window.removeEventListener("keydown", host.__mcpEscHandler, true);
@@ -191,31 +263,47 @@ export function injectedSnapshot(options) {
   const vw = window.innerWidth || document.documentElement.clientWidth || 1280;
   const vh = window.innerHeight || document.documentElement.clientHeight || 800;
 
-  // Clear previous ref tags cleanly before re-indexing
-  const clearOldRefs = (root) => {
-    for (const el of root.querySelectorAll("[data-mcp-pilot-ref]")) {
+  const collectRoots = (startRoot) => {
+    const roots = [startRoot];
+    for (let idx = 0; idx < roots.length; idx += 1) {
+      const r = roots[idx];
+      for (const el of r.querySelectorAll("*")) {
+        if (el.shadowRoot) roots.push(el.shadowRoot);
+      }
+    }
+    return roots;
+  };
+
+  const docRoots = collectRoots(document);
+
+  // Phase 1 (write-only): clear previous ref tags before any layout/style reads
+  for (const r of docRoots) {
+    for (const el of r.querySelectorAll("[data-mcp-pilot-ref]")) {
       el.removeAttribute("data-mcp-pilot-ref");
     }
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) clearOldRefs(el.shadowRoot);
-    }
-  };
-  clearOldRefs(document);
+  }
 
-  const isVisible = (el) => {
-    const style = window.getComputedStyle(el);
-    if (!style || style.display === "none" || style.visibility === "hidden" || parseFloat(style.opacity) === 0) {
-      return false;
-    }
+  // Phase 2 (read-only): measure visibility/rect/text without DOM mutations (prevents layout thrashing)
+  const getVisibleRect = (el) => {
     const rect = el.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return false;
+    if (rect.width <= 0 || rect.height <= 0) return null;
     if (includeViewportOnly) {
-      if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) return false;
+      if (rect.bottom < 0 || rect.top > vh || rect.right < 0 || rect.left > vw) return null;
     }
-    return true;
+    const style = window.getComputedStyle(el);
+    if (
+      !style ||
+      style.display === "none" ||
+      style.visibility === "hidden" ||
+      style.opacity === "0" ||
+      parseFloat(style.opacity) === 0
+    ) {
+      return null;
+    }
+    return rect;
   };
 
-  const getAccessibleName = (el) => {
+  const getAccessibleName = (el, tag) => {
     const ariaLabel = el.getAttribute("aria-label");
     if (ariaLabel && ariaLabel.trim()) return ariaLabel.trim();
 
@@ -229,14 +317,22 @@ export function injectedSnapshot(options) {
       if (joined) return joined;
     }
 
-    if (el.id) {
-      const explicitLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
-      if (explicitLabel?.innerText?.trim()) return explicitLabel.innerText.trim();
-    }
-
-    const parentLabel = el.closest("label");
-    if (parentLabel?.innerText?.trim()) {
-      return parentLabel.innerText.trim().slice(0, 120);
+    if (el.labels !== undefined) {
+      if (el.labels && el.labels.length > 0) {
+        for (const lbl of el.labels) {
+          const lblText = lbl.innerText?.trim();
+          if (lblText) return lblText.slice(0, 120);
+        }
+      }
+    } else {
+      if (el.id) {
+        const explicitLabel = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (explicitLabel?.innerText?.trim()) return explicitLabel.innerText.trim();
+      }
+      const parentLabel = el.closest("label");
+      if (parentLabel?.innerText?.trim()) {
+        return parentLabel.innerText.trim().slice(0, 120);
+      }
     }
 
     const placeholder = el.getAttribute("placeholder");
@@ -245,11 +341,13 @@ export function injectedSnapshot(options) {
     const title = el.getAttribute("title");
     if (title && title.trim()) return title.trim();
 
-    const alt = el.getAttribute("alt") || el.querySelector("img[alt]")?.getAttribute("alt");
+    const alt = el.getAttribute("alt") || (el.firstElementChild ? el.querySelector("img[alt]")?.getAttribute("alt") : "");
     if (alt && alt.trim()) return alt.trim();
 
-    const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
-    if (inner) return inner.slice(0, 120);
+    if (tag !== "input" && el.childNodes.length > 0) {
+      const inner = (el.innerText || el.textContent || "").replace(/\s+/g, " ").trim();
+      if (inner) return inner.slice(0, 120);
+    }
 
     const nameAttr = el.getAttribute("name");
     if (nameAttr) return nameAttr;
@@ -258,6 +356,7 @@ export function injectedSnapshot(options) {
   };
 
   const collected = [];
+  const pendingRefs = [];
   const seen = new Set();
   let seq = 0;
 
@@ -268,14 +367,15 @@ export function injectedSnapshot(options) {
       if (seen.has(el)) continue;
       seen.add(el);
       if (el.id === "__chrome_mcp_pilot_hud__") continue;
-      if (!isVisible(el)) continue;
+      const rect = getVisibleRect(el);
+      if (!rect) continue;
 
       const tag = el.tagName.toLowerCase();
       const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
       if (inputType === "hidden") continue;
 
       const role = el.getAttribute("role") || (tag === "a" ? "link" : tag === "button" ? "button" : tag);
-      const name = getAccessibleName(el).slice(0, 120);
+      const name = getAccessibleName(el, tag).slice(0, 120);
       const placeholder = (el.getAttribute("placeholder") || "").slice(0, 80);
 
       if (filterText) {
@@ -285,27 +385,28 @@ export function injectedSnapshot(options) {
 
       seq += 1;
       const ref = `e${seq}`;
-      el.setAttribute("data-mcp-pilot-ref", ref);
+      pendingRefs.push([el, ref]);
 
-      const rect = el.getBoundingClientRect();
       const item = {
         ref,
         tag,
         role,
         name,
-        rect: {
+      };
+      if (!compact) {
+        item.rect = {
           x: Math.round(rect.left),
           y: Math.round(rect.top),
           w: Math.round(rect.width),
           h: Math.round(rect.height),
-        },
-      };
+        };
+      }
 
       if (inputType) item.type = inputType;
       if (placeholder && placeholder !== name) item.placeholder = placeholder;
       if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
 
-      if (tag === "a" && el.getAttribute("href")) {
+      if (tag === "a" && el.hasAttribute("href")) {
         item.href = String(el.href || el.getAttribute("href")).slice(0, 200);
       }
 
@@ -323,9 +424,11 @@ export function injectedSnapshot(options) {
         item.value = String(el.value).slice(0, 120);
       } else if (tag === "select") {
         item.value = el.value;
-        item.options = Array.from(el.options || [])
-          .slice(0, 25)
-          .map((o) => ({ value: o.value, label: (o.textContent || "").trim().slice(0, 60), selected: o.selected }));
+        if (!compact) {
+          item.options = Array.from(el.options || [])
+            .slice(0, 25)
+            .map((o) => ({ value: o.value, label: (o.textContent || "").trim().slice(0, 60), selected: o.selected }));
+        }
       } else if (el.isContentEditable) {
         item.contentEditable = true;
         const txt = (el.innerText || "").trim();
@@ -334,26 +437,32 @@ export function injectedSnapshot(options) {
 
       collected.push(item);
     }
-
-    // Traverse open shadow roots
-    for (const el of root.querySelectorAll("*")) {
-      if (collected.length >= maxElements) return;
-      if (el.shadowRoot) visitRoot(el.shadowRoot);
-    }
   };
 
-  visitRoot(scopeRoot);
+  const targetRoots = scopeRoot === document ? docRoots : collectRoots(scopeRoot);
+  for (const r of targetRoots) {
+    if (collected.length >= maxElements) break;
+    visitRoot(r);
+  }
 
-  const headings = Array.from(scopeRoot.querySelectorAll("h1, h2, h3"))
-    .filter(isVisible)
-    .slice(0, 12)
-    .map((h) => `${h.tagName.toLowerCase()}: ${(h.innerText || "").replace(/\s+/g, " ").trim().slice(0, 100)}`);
+  const headings = [];
+  const headingLimit = compact ? 6 : 12;
+  for (const heading of scopeRoot.querySelectorAll("h1, h2, h3")) {
+    if (!getVisibleRect(heading)) continue;
+    headings.push(`${heading.tagName.toLowerCase()}: ${(heading.innerText || "").replace(/\s+/g, " ").trim().slice(0, 100)}`);
+    if (headings.length >= headingLimit) break;
+  }
 
   const scrollInfo = {
     x: Math.round(window.scrollX),
     y: Math.round(window.scrollY),
     maxY: Math.max(0, Math.round((document.documentElement.scrollHeight || 0) - vh)),
   };
+
+  // Phase 3 (write-only): apply data-mcp-pilot-ref tags after all reads finish
+  for (const [el, ref] of pendingRefs) {
+    el.setAttribute("data-mcp-pilot-ref", ref);
+  }
 
   if (compact) {
     const lines = [
@@ -363,7 +472,7 @@ export function injectedSnapshot(options) {
       `Scope: ${scopedSelector || "document"} | Elements: ${collected.length} | ScrollY: ${scrollInfo.y}/${scrollInfo.maxY}`,
     ];
     if (headings.length > 0) {
-      lines.push(`Headings: ${headings.slice(0, 6).join(" | ")}`);
+      lines.push(`Headings: ${headings.join(" | ")}`);
     }
     for (const item of collected) {
       const kind = item.type ? `${item.tag}(${item.type})` : item.role !== item.tag ? `${item.tag}/${item.role}` : item.tag;
@@ -572,16 +681,27 @@ export function injectedType(options) {
  * Batch-fill form fields (text, email, password, checkbox, radio, select) and optionally submit.
  */
 export function injectedFillForm(options) {
-  const findTarget = (root, ref, selector) => {
+  let cachedRoots = null;
+  const findTarget = (ref, selector) => {
     const query = ref ? `[data-mcp-pilot-ref="${CSS.escape(ref)}"]` : selector;
     if (!query) return null;
-    const direct = root.querySelector(query);
+    const direct = document.querySelector(query);
     if (direct) return direct;
-    for (const el of root.querySelectorAll("*")) {
-      if (el.shadowRoot) {
-        const hit = findTarget(el.shadowRoot, ref, selector);
-        if (hit) return hit;
+    if (!cachedRoots) {
+      cachedRoots = [];
+      const queue = [document];
+      for (let i = 0; i < queue.length; i += 1) {
+        for (const node of queue[i].querySelectorAll("*")) {
+          if (node.shadowRoot) {
+            cachedRoots.push(node.shadowRoot);
+            queue.push(node.shadowRoot);
+          }
+        }
       }
+    }
+    for (const sr of cachedRoots) {
+      const hit = sr.querySelector(query);
+      if (hit) return hit;
     }
     return null;
   };
@@ -592,7 +712,7 @@ export function injectedFillForm(options) {
   let touchedPassword = false;
 
   for (const field of fields) {
-    const el = findTarget(document, field.ref, field.selector);
+    const el = findTarget(field.ref, field.selector);
     if (!el) {
       throw new Error(`Form field not found (${field.ref || field.selector}).`);
     }
@@ -650,7 +770,7 @@ export function injectedFillForm(options) {
 
   let submitted = false;
   if (options?.submitRef || options?.submitSelector) {
-    const btn = findTarget(document, options.submitRef, options.submitSelector);
+    const btn = findTarget(options.submitRef, options.submitSelector);
     if (!btn) {
       throw new Error(`Submit element not found (${options.submitRef || options.submitSelector}).`);
     }
@@ -838,15 +958,107 @@ export function injectedScroll(options) {
  * Check a single wait condition (polled from the service worker).
  */
 export function injectedCheckWaitCondition(options) {
-  const bodyText = document.body?.innerText || "";
-  if (options?.text && !bodyText.includes(String(options.text))) {
-    return { matched: false };
-  }
-  if (options?.textGone && bodyText.includes(String(options.textGone))) {
-    return { matched: false };
-  }
   if (options?.selector && !document.querySelector(String(options.selector))) {
     return { matched: false };
   }
+  if (options?.text || options?.textGone) {
+    const bodyText = document.body?.innerText || "";
+    if (options?.text && !bodyText.includes(String(options.text))) {
+      return { matched: false };
+    }
+    if (options?.textGone && bodyText.includes(String(options.textGone))) {
+      return { matched: false };
+    }
+  }
   return { matched: true, url: location.href, title: document.title || "" };
+}
+
+/**
+ * Wait inside the tab using a MutationObserver + short fallback poll for up to sliceMs.
+ * Resolves as soon as the condition matches, avoiding 250ms blind-poll latency and excess IPC calls.
+ */
+export function injectedWaitForSlice(options) {
+  const selector = options?.selector ? String(options.selector) : "";
+  const wantedText = options?.text ? String(options.text) : "";
+  const goneText = options?.textGone ? String(options.textGone) : "";
+  const sliceMs = Math.min(Math.max(Number(options?.sliceMs) || 1500, 100), 5000);
+
+  const checkNow = () => {
+    if (selector && !document.querySelector(selector)) return false;
+    if (wantedText || goneText) {
+      const bodyText = document.body?.innerText || "";
+      if (wantedText && !bodyText.includes(wantedText)) return false;
+      if (goneText && bodyText.includes(goneText)) return false;
+    }
+    return true;
+  };
+
+  if (checkNow()) {
+    return { matched: true, url: location.href, title: document.title || "" };
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    let microPending = false;
+    let lastCheckAt = Date.now();
+    let observer = null;
+    let pollTimer = null;
+    let sliceTimer = null;
+    let trailingTimer = null;
+
+    const finish = (matched) => {
+      if (settled) return;
+      settled = true;
+      if (observer) observer.disconnect();
+      if (pollTimer) clearInterval(pollTimer);
+      if (sliceTimer) clearTimeout(sliceTimer);
+      if (trailingTimer) clearTimeout(trailingTimer);
+      resolve(
+        matched
+          ? { matched: true, url: location.href, title: document.title || "" }
+          : { matched: false }
+      );
+    };
+
+    const runCheck = () => {
+      lastCheckAt = Date.now();
+      if (!settled && checkNow()) finish(true);
+    };
+
+    const scheduleCheck = () => {
+      if (settled) return;
+      const elapsed = Date.now() - lastCheckAt;
+      if (elapsed >= 24) {
+        if (!microPending) {
+          microPending = true;
+          queueMicrotask(() => {
+            microPending = false;
+            runCheck();
+          });
+        }
+      } else if (!trailingTimer) {
+        trailingTimer = setTimeout(() => {
+          trailingTimer = null;
+          runCheck();
+        }, 24 - elapsed);
+      }
+    };
+
+    const root = document.documentElement || document.body;
+    if (root && typeof MutationObserver === "function") {
+      observer = new MutationObserver(scheduleCheck);
+      observer.observe(root, {
+        childList: true,
+        subtree: true,
+        ...(wantedText || goneText ? { characterData: true } : {}),
+        ...(selector ? { attributes: true } : {}),
+      });
+    }
+
+    pollTimer = setInterval(() => {
+      if (checkNow()) finish(true);
+    }, 200);
+
+    sliceTimer = setTimeout(() => finish(checkNow()), sliceMs);
+  });
 }
