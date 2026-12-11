@@ -17,6 +17,7 @@ import { fileURLToPath } from "node:url";
 
 import { TOOL_DEFINITIONS, validateToolCall } from "./tools-schema.mjs";
 import { ExtensionBridge } from "./ws-bridge.mjs";
+import { forwardRpcToHub, startHubIpcServer } from "./hub.mjs";
 
 const SERVER_NAME = "antigravity-chrome";
 const SERVER_VERSION = "1.3.0";
@@ -235,10 +236,10 @@ export function createMcpMessageHandler({ bridge, protocolVersion = SUPPORTED_PR
 function printHelp() {
   process.stdout.write(
     [
-      `Antigravity-Chrome v${SERVER_VERSION} (反重力 Net.Coffee 优化版)`,
+      `Antigravity-Chrome v${SERVER_VERSION} — Multi-Agent Browser MCP`,
       "",
       "Usage:",
-      "  node server/index.mjs                 Start stdio MCP server + 127.0.0.1 WebSocket bridge",
+      "  node server/index.mjs                 Start stdio MCP server (auto-joins shared multi-agent Hub)",
       "  node server/index.mjs --print-token   Show (or generate) the 256-bit Pairing Token",
       "  node server/index.mjs --rotate-token  Generate a new 256-bit Pairing Token",
       "  node server/index.mjs --version       Print version",
@@ -246,6 +247,7 @@ function printHelp() {
       "",
       "Environment Variables:",
       "  CHROME_MCP_PORT          Loopback WebSocket port (1024-65535, default: 18765)",
+      "  CHROME_MCP_HUB_PORT      Loopback multi-agent Hub IPC port (default: CHROME_MCP_PORT + 1)",
       "  CHROME_MCP_TOKEN         Optional custom pairing token (>= 16 chars; avoids writing token file)",
       "  CHROME_MCP_EXTENSION_ID  Optional 32-char Chrome Extension ID to pin WebSocket Origin strictly",
       "",
@@ -282,22 +284,71 @@ async function main() {
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
     throw new Error(`Invalid CHROME_MCP_PORT: ${process.env.CHROME_MCP_PORT}`);
   }
+  const hubPort = Number(process.env.CHROME_MCP_HUB_PORT || port + 1);
+  if (!Number.isInteger(hubPort) || hubPort < 1024 || hubPort > 65535 || hubPort === port) {
+    throw new Error(`Invalid CHROME_MCP_HUB_PORT: ${process.env.CHROME_MCP_HUB_PORT}`);
+  }
 
   const allowedExtensionId = String(process.env.CHROME_MCP_EXTENSION_ID || "").trim();
   const { token, source } = resolveOrCreatePairingToken();
 
-  const bridge = new ExtensionBridge({
-    port,
-    token,
-    allowedExtensionId,
-    logger: logErr,
-  });
+  let bridge = null;
+  let hubIpc = null;
+  let localHandler = null;
 
-  const boundPort = await bridge.start();
-  logErr(`Local WebSocket bridge listening on ws://127.0.0.1:${boundPort}/bridge`);
-  logErr(`Pairing token loaded from: ${source} (run 'node server/index.mjs --print-token' to view)`);
+  async function tryBecomeHub() {
+    const candidateBridge = new ExtensionBridge({
+      port,
+      token,
+      allowedExtensionId,
+      logger: logErr,
+    });
+    try {
+      const boundPort = await candidateBridge.start();
+      const handler = createMcpMessageHandler({ bridge: candidateBridge });
+      const ipc = await startHubIpcServer({
+        port: hubPort,
+        token,
+        handleMessage: handler,
+        logger: logErr,
+      });
+      bridge = candidateBridge;
+      hubIpc = ipc;
+      localHandler = handler;
+      logErr(`Local WebSocket bridge listening on ws://127.0.0.1:${boundPort}/bridge`);
+      logErr(`Pairing token loaded from: ${source} (run 'node server/index.mjs --print-token' to view)`);
+      return true;
+    } catch (err) {
+      await candidateBridge.stop().catch(() => {});
+      if (err && err.code === "EADDRINUSE") {
+        return false;
+      }
+      throw err;
+    }
+  }
 
-  const handleMessage = createMcpMessageHandler({ bridge });
+  const isHub = await tryBecomeHub();
+  if (!isHub) {
+    logErr(`Shared Hub already active on 127.0.0.1:${hubPort}; running in multi-agent proxy mode.`);
+  }
+
+  async function handleMessage(parsed) {
+    if (localHandler) {
+      return localHandler(parsed);
+    }
+    try {
+      return await forwardRpcToHub({ hubPort, token, message: parsed });
+    } catch (err) {
+      if (err && (err.code === "ECONNREFUSED" || /ECONNREFUSED/.test(String(err.message)))) {
+        const promoted = await tryBecomeHub();
+        if (promoted && localHandler) {
+          return localHandler(parsed);
+        }
+        return forwardRpcToHub({ hubPort, token, message: parsed });
+      }
+      throw err;
+    }
+  }
 
   const rl = readline.createInterface({
     input: process.stdin,
@@ -328,7 +379,8 @@ async function main() {
   });
 
   const shutdown = async () => {
-    await bridge.stop();
+    if (hubIpc) await hubIpc.close();
+    if (bridge) await bridge.stop();
     process.exit(0);
   };
 

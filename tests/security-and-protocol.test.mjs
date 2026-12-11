@@ -7,6 +7,7 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 
 import { createMcpMessageHandler } from "../server/index.mjs";
+import { forwardRpcToHub, startHubIpcServer } from "../server/hub.mjs";
 import { TOOL_DEFINITIONS, assertSafeHttpUrl, validateToolCall } from "../server/tools-schema.mjs";
 import { ExtensionBridge, validateUpgradeHeaders } from "../server/ws-bridge.mjs";
 
@@ -437,6 +438,7 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   // Verify zero eval / new Function / child_process in production code
   const prodFiles = [
     "server/index.mjs",
+    "server/hub.mjs",
     "server/ws-bridge.mjs",
     "server/tools-schema.mjs",
     "extension/background/service-worker.js",
@@ -476,4 +478,47 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   assert.match(html, /id="btn-close-ai-tabs"/, "Expected one-click close AI tabs button in sidepanel.html");
   assert.match(html, /id="chk-bg-tabs"/, "Expected background tabs toggle in sidepanel.html");
   assert.match(html, /id="select-domain-mode"/, "Expected domain policy mode selector in sidepanel.html");
+});
+
+test("Multi-Agent Hub: enforces token auth and forwards concurrent client RPCs", async () => {
+  const token = crypto.randomBytes(32).toString("hex");
+  const bridge = new ExtensionBridge({ port: 0, token });
+  await bridge.start();
+  const handleMessage = createMcpMessageHandler({ bridge });
+  const hub = await startHubIpcServer({ port: 0, token, handleMessage });
+
+  try {
+    // Reject wrong token
+    await assert.rejects(
+      () =>
+        forwardRpcToHub({
+          hubPort: hub.port,
+          token: "wrong-token",
+          message: { jsonrpc: "2.0", id: 1, method: "ping" },
+        }),
+      /HTTP 401/
+    );
+
+    // Concurrent calls from two simulated agents (e.g. Codex + OpenCode)
+    const [r1, r2] = await Promise.all([
+      forwardRpcToHub({
+        hubPort: hub.port,
+        token,
+        message: { jsonrpc: "2.0", id: 10, method: "tools/list" },
+      }),
+      forwardRpcToHub({
+        hubPort: hub.port,
+        token,
+        message: { jsonrpc: "2.0", id: 11, method: "ping" },
+      }),
+    ]);
+
+    assert.equal(r1.id, 10);
+    assert.equal(r1.result.tools.length, 22);
+    assert.equal(r2.id, 11);
+    assert.deepEqual(r2.result, {});
+  } finally {
+    await hub.close();
+    await bridge.stop();
+  }
 });

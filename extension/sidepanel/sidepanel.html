@@ -1,235 +1,237 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="color-scheme" content="light dark">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Antigravity-Chrome · 反重力 Net.Coffee 优化版</title>
+  <title>Browser MCP · Chrome Bridge</title>
   <link rel="stylesheet" href="sidepanel.css">
 </head>
 <body>
   <div class="app">
     <header id="app-header" class="header">
       <div class="masthead">
-        <svg class="mast-orbits" aria-hidden="true" viewBox="0 0 180 100" focusable="false">
-          <g transform="rotate(-32 104 50)" fill="none" stroke="currentColor">
-            <ellipse cx="100" cy="40" rx="72" ry="21"/><ellipse cx="100" cy="45" rx="72" ry="21"/>
-            <ellipse cx="100" cy="50" rx="72" ry="21"/><ellipse cx="100" cy="55" rx="72" ry="21"/>
-            <ellipse cx="100" cy="60" rx="72" ry="21"/><ellipse cx="100" cy="65" rx="72" ry="21"/>
-          </g>
-        </svg>
         <div class="brand-row">
-          <img src="../icons/icon-48.png" width="28" height="28" alt="">
-          <button id="btn-lang" type="button" class="lang-btn" title="Switch to English" aria-label="Switch to English">
-            <span lang="zh-CN">中文</span><span lang="en">EN</span>
-          </button>
+          <img src="../icons/icon-48.png" width="26" height="26" alt="">
+          <div class="brand-copy">
+            <h1>Browser MCP</h1>
+            <p class="brand-sub">Shared Chrome Bridge · Multi-Agent</p>
+          </div>
         </div>
-        <h1>Antigravity-Chrome</h1>
-        <p id="brand-sub">反重力 Net.Coffee 优化版</p>
-      </div>
-      <div class="session-bar">
         <span id="status-pill" class="status-pill status-offline" role="status" aria-live="polite">
           <span class="dot" aria-hidden="true"></span>
-          <span id="status-text">未连接</span>
+          <span id="status-text">Disconnected</span>
         </span>
-        <button id="btn-kill" type="button" class="kill-btn">
-          <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M7 4h10l3 3v10l-3 3H7l-3-3V7z M9 9h6v6H9z"/></svg>
-          <span id="lbl-kill-text">急停 AI 控制</span>
-        </button>
-        <button id="btn-release-kill" type="button" class="kill-btn release hidden">
-          <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M4 10a8 8 0 1 1 1 7 M4 4v6h6"/></svg>
-          <span id="lbl-release-text">解除急停</span>
-        </button>
+      </div>
+
+      <div class="session-bar">
+        <span class="loopback-chip">127.0.0.1</span>
+        <div class="session-actions">
+          <button id="btn-theme" type="button" class="theme-btn" title="Switch light/dark theme">Dark</button>
+          <button id="btn-kill" type="button" class="kill-btn">Stop AI</button>
+          <button id="btn-release-kill" type="button" class="kill-btn release hidden">Resume AI</button>
+        </div>
       </div>
     </header>
 
-    <section id="quickstart-card" class="card card-success hidden" aria-live="polite">
-      <div class="card-header">
-        <div class="title-with-spark">
-          <svg class="line-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M12 2c1.4 6.3 3.8 8.6 10 10-6.2 1.4-8.6 3.7-10 10C10.6 15.7 8.2 13.4 2 12c6.2-1.4 8.6-3.7 10-10z"/></svg>
-          <h2 id="lbl-qs-title">试试你的第一条指令</h2>
-        </div>
-        <button id="btn-dismiss-qs" type="button" class="btn btn-icon-only" title="收起提示" aria-label="收起提示">×</button>
-      </div>
-      <p id="lbl-qs-desc" class="qs-desc">复制后，发给已连接的 MCP 客户端。</p>
-      <div id="qs-prompt-box" class="qs-prompt-box">你现在试着控制我Chrome浏览器，打开ip.net.coffee，看看我有哪些出口IP，以及延迟情况。</div>
-      <div class="btn-row">
-        <button id="btn-copy-prompt" type="button" class="btn btn-success-action">复制提示词</button>
-      </div>
-    </section>
-
     <section id="approval-card" class="card card-warning hidden" aria-live="assertive">
       <div class="card-header">
-        <h2 id="lbl-approval-title">待人工审批操作</h2>
-        <span id="lbl-approval-badge" class="badge badge-warn">需确认</span>
+        <h2>Approval Required</h2>
+        <span class="badge badge-warn">Confirm</span>
       </div>
       <p id="approval-tool" class="mono small"></p>
       <p id="approval-url" class="muted small truncate"></p>
       <div class="btn-row">
-        <button id="btn-approve" type="button" class="btn btn-primary">允许执行</button>
-        <button id="btn-deny" type="button" class="btn btn-danger-outline">拒绝</button>
+        <button id="btn-approve" type="button" class="btn btn-primary">Approve</button>
+        <button id="btn-deny" type="button" class="btn btn-danger-outline">Deny</button>
       </div>
     </section>
 
-    <section id="conn-card" class="card" aria-labelledby="sec-conn">
-      <div class="card-header">
-        <h2 id="sec-conn">本机 MCP 配对</h2>
-        <span class="badge badge-loopback">127.0.0.1</span>
-      </div>
+    <nav class="tab-bar" role="tablist" aria-label="Panel sections">
+      <button type="button" class="tab-btn active" role="tab" aria-selected="true" data-tab="connect">Connect</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="safety">Safety</button>
+      <button type="button" class="tab-btn" role="tab" aria-selected="false" data-tab="logs">Logs</button>
+    </nav>
 
-      <div id="token-spotlight" class="token-spotlight token-spotlight--attention">
-        <div class="token-spotlight-head">
-          <label for="input-token" id="lbl-token" class="token-title">配对密钥 · Pairing Token</label>
-          <span id="badge-token-step" class="badge badge-step">第 1 步</span>
+    <!-- TAB 1: CONNECT -->
+    <div id="panel-connect" class="tab-panel">
+      <section class="card">
+        <div class="card-header">
+          <h2>Local Hub Pairing</h2>
+          <span id="badge-token-step" class="badge badge-step">Step 1</span>
         </div>
-        <p id="lbl-token-hint" class="token-hint">粘贴 64 位密钥，或运行 <code>--print-token</code> 获取。</p>
+        <p class="muted small">Paste your 64-char token (from <code>--print-token</code>) to connect Chrome to all local AI agents.</p>
+
         <div class="input-with-btn">
-          <input id="input-token" aria-describedby="lbl-token-hint" type="password" autocomplete="off" spellcheck="false" placeholder="粘贴 64 位密钥">
-          <button id="btn-toggle-token" type="button" class="btn btn-ghost">显示</button>
+          <input id="input-token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste 64-character pairing token">
+          <button id="btn-toggle-token" type="button" class="btn btn-ghost">Show</button>
         </div>
-      </div>
 
-      <div class="btn-row">
-        <button id="btn-connect" type="button" class="btn btn-primary">连接本机 MCP</button>
-        <button id="btn-disconnect" type="button" class="btn btn-secondary hidden">断开连接</button>
-      </div>
+        <div class="btn-row">
+          <button id="btn-connect" type="button" class="btn btn-primary">Connect</button>
+          <button id="btn-disconnect" type="button" class="btn btn-secondary hidden">Disconnect</button>
+        </div>
+        <p id="conn-error" class="error-text hidden" role="alert"></p>
 
-      <p id="conn-error" class="error-text hidden" role="alert"></p>
-
-      <details class="connection-details">
-        <summary><span id="lbl-details">连接设置</span></summary>
-        <div class="field-grid">
-          <label class="field">
-            <span id="lbl-port">回环端口</span>
-            <input id="input-port" type="number" min="1024" max="65535" value="18765" inputmode="numeric">
-          </label>
-          <div class="field">
-            <label for="input-ext-id" id="lbl-ext-id">扩展 ID（可选绑定）</label>
-            <div class="input-with-btn">
-              <input id="input-ext-id" type="text" readonly>
-              <button id="btn-copy-ext-id" type="button" class="btn btn-ghost">复制</button>
+        <details class="connection-details">
+          <summary>Advanced Settings</summary>
+          <div class="field-grid">
+            <label class="field">
+              <span>WebSocket Port</span>
+              <input id="input-port" type="number" min="1024" max="65535" value="18765" inputmode="numeric">
+            </label>
+            <div class="field">
+              <label for="input-ext-id">Extension ID</label>
+              <div class="input-with-btn">
+                <input id="input-ext-id" type="text" readonly>
+                <button id="btn-copy-ext-id" type="button" class="btn btn-ghost">Copy</button>
+              </div>
             </div>
           </div>
+          <label class="toggle-row">
+            <span>Auto-reconnect on disconnect</span>
+            <input id="chk-autoconnect" type="checkbox" class="toggle-switch" role="switch">
+          </label>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Connect Any AI Agent</h2>
+          <span class="badge">Multi-Agent Hub</span>
         </div>
+        <p class="muted small">Copy a prompt and paste it to any AI agent to auto-configure Chrome MCP:</p>
+
+        <div class="agent-pills" role="tablist" aria-label="Agent config format">
+          <button type="button" class="agent-pill active" data-agent="antigravity">Antigravity</button>
+          <button type="button" class="agent-pill" data-agent="codex">Codex</button>
+          <button type="button" class="agent-pill" data-agent="opencode">OpenCode</button>
+          <button type="button" class="agent-pill" data-agent="claude">Claude</button>
+        </div>
+
+        <pre id="agent-config-code" class="code-box code-wrap"></pre>
+        <div class="btn-row">
+          <button id="btn-copy-agent-config" type="button" class="btn btn-secondary">Copy Prompt</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 2: SAFETY -->
+    <div id="panel-safety" class="tab-panel hidden">
+      <section class="card">
+        <div class="card-header">
+          <h2>Permissions &amp; Tabs</h2>
+          <span class="badge">Manifest V3</span>
+        </div>
+
+        <label class="field">
+          <span>Control Mode</span>
+          <select id="select-mode" aria-describedby="mode-description">
+            <option value="full">Full Control</option>
+            <option value="confirm">Confirm Before Actions</option>
+            <option value="readonly">Read-Only</option>
+          </select>
+          <small id="mode-description" class="muted">Allow clicks, typing, sign-in, and tab management.</small>
+        </label>
+
         <label class="toggle-row">
-          <span id="lbl-autoconnect">断线时自动重连</span>
-          <input id="chk-autoconnect" type="checkbox" class="toggle-switch" role="switch">
+          <span>Auto-group AI tabs <span class="tag-pill-purple">AI</span></span>
+          <input id="chk-tabgroup" type="checkbox" class="toggle-switch" role="switch" checked>
         </label>
-      </details>
-    </section>
 
-    <section class="card guard-card" aria-labelledby="sec-guard">
-      <div class="card-header">
-        <h2 id="sec-guard">自动化与安全</h2>
-        <span id="badge-guard" class="badge badge-accent">Manifest V3</span>
-      </div>
+        <div class="tab-lifecycle-box">
+          <div class="tab-limit-grid">
+            <label class="field compact-field">
+              <span>Max AI Tabs</span>
+              <select id="select-max-tabs">
+                <option value="1">1 tab</option>
+                <option value="2">2 tabs</option>
+                <option value="3" selected>3 tabs (Default)</option>
+                <option value="5">5 tabs</option>
+                <option value="0">Unlimited</option>
+              </select>
+            </label>
+            <label class="field compact-field">
+              <span>Idle Auto-Close</span>
+              <select id="select-idle-close">
+                <option value="0" selected>Off (Manual)</option>
+                <option value="5">5 min</option>
+                <option value="15">15 min</option>
+                <option value="30">30 min</option>
+              </select>
+            </label>
+          </div>
+          <div class="tab-cleanup-row">
+            <span id="lbl-tab-cap-hint" class="muted small">Oldest AI tab closes when limit is reached</span>
+            <button id="btn-close-ai-tabs" type="button" class="btn btn-compact" disabled>Close AI Tabs (0)</button>
+          </div>
+        </div>
 
-      <label class="field">
-        <span id="lbl-mode">控制权限模式</span>
-        <select id="select-mode" aria-describedby="mode-description">
-          <option value="full">完全控制</option>
-          <option value="confirm">操作前审批</option>
-          <option value="readonly">只读观察</option>
-        </select>
-        <small id="mode-description">允许点击、输入、登录与标签管理。</small>
-      </label>
+        <label class="toggle-row">
+          <span>Open AI tabs in background</span>
+          <input id="chk-bg-tabs" type="checkbox" class="toggle-switch" role="switch">
+        </label>
 
-      <label class="toggle-row">
-        <span class="toggle-label-group">
-          <span id="lbl-tabgroup">自动归入标签组</span>
-          <span class="tag-pill-purple">Antigravity</span>
-        </span>
-        <input id="chk-tabgroup" type="checkbox" class="toggle-switch" role="switch" checked>
-      </label>
+        <label class="toggle-row">
+          <span>Show viewport border &amp; Esc banner</span>
+          <input id="chk-hud" type="checkbox" class="toggle-switch" role="switch" checked>
+        </label>
 
-      <div class="tab-lifecycle-box">
-        <div class="tab-limit-grid">
-          <label class="field compact-field">
-            <span id="lbl-max-tabs">AI 标签上限</span>
-            <select id="select-max-tabs">
-              <option value="1">1 个</option>
-              <option value="2">2 个</option>
-              <option value="3" selected>3 个（默认）</option>
-              <option value="5">5 个</option>
-              <option value="0">不限制</option>
+        <label class="toggle-row">
+          <span>Protect banking &amp; checkout pages</span>
+          <input id="chk-payment-guard" type="checkbox" class="toggle-switch" role="switch" checked>
+        </label>
+
+        <div class="field">
+          <div class="field-head">
+            <label for="textarea-denylist">Domain Rules (one per line)</label>
+            <select id="select-domain-mode" class="inline-select" aria-label="Domain rule mode">
+              <option value="denylist" selected>Denylist · Block</option>
+              <option value="allowlist">Allowlist · Only Allow</option>
+            </select>
+          </div>
+          <textarea id="textarea-denylist" rows="3" spellcheck="false" placeholder="bank.example.com&#10;vault.bitwarden.com"></textarea>
+        </div>
+
+        <div class="btn-row">
+          <button id="btn-save-policy" type="button" class="btn btn-primary">Save Policy</button>
+          <span id="policy-saved" class="saved-hint" aria-live="polite"></span>
+        </div>
+      </section>
+    </div>
+
+    <!-- TAB 3: LOGS -->
+    <div id="panel-logs" class="tab-panel hidden">
+      <section class="card">
+        <div class="card-header">
+          <h2>Local Activity Log</h2>
+          <div class="mini-actions">
+            <button id="btn-export-logs" type="button" class="btn btn-ghost">Export</button>
+            <button id="btn-clear-logs" type="button" class="btn btn-ghost">Clear</button>
+          </div>
+        </div>
+
+        <div class="audit-meta-row">
+          <p id="audit-note" class="muted small">Password fields are redacted.</p>
+          <label class="audit-retention">
+            <span>Auto-clear</span>
+            <select id="select-audit-retention" aria-label="Log retention">
+              <option value="1">1 hour</option>
+              <option value="8">8 hours</option>
+              <option value="24">1 day</option>
+              <option value="168" selected>7 days</option>
+              <option value="720">30 days</option>
+              <option value="0">Manual</option>
             </select>
           </label>
-          <label class="field compact-field">
-            <span id="lbl-idle-close">空闲自动关闭</span>
-            <select id="select-idle-close">
-              <option value="0" selected>关闭（手动）</option>
-              <option value="5">5 分钟</option>
-              <option value="15">15 分钟</option>
-              <option value="30">30 分钟</option>
-            </select>
-          </label>
         </div>
-        <div class="tab-cleanup-row">
-          <span id="lbl-tab-cap-hint" class="muted small">超出自动关闭最早 AI 标签</span>
-          <button id="btn-close-ai-tabs" type="button" class="btn btn-compact" disabled>关闭 AI 标签 (0)</button>
-        </div>
-      </div>
 
-      <label class="toggle-row">
-        <span id="lbl-bg-tabs">后台打开 AI 标签（不抢当前焦点）</span>
-        <input id="chk-bg-tabs" type="checkbox" class="toggle-switch" role="switch">
-      </label>
-
-      <label class="toggle-row">
-        <span id="lbl-hud">显示操作边框与停止横幅（Esc 急停）</span>
-        <input id="chk-hud" type="checkbox" class="toggle-switch" role="switch" checked>
-      </label>
-
-      <label class="toggle-row">
-        <span id="lbl-payment-guard">拦截网银与收银台操作</span>
-        <input id="chk-payment-guard" type="checkbox" class="toggle-switch" role="switch" checked>
-      </label>
-
-      <div class="field">
-        <div class="field-head">
-          <label for="textarea-denylist" id="lbl-denylist">域名访问规则（每行一个）</label>
-          <select id="select-domain-mode" class="inline-select" aria-label="域名规则模式">
-            <option value="denylist" selected>黑名单 · 禁止</option>
-            <option value="allowlist">白名单 · 仅允许</option>
-          </select>
-        </div>
-        <textarea id="textarea-denylist" rows="3" spellcheck="false" placeholder="bank.example.com&#10;vault.bitwarden.com"></textarea>
-      </div>
-
-      <div class="btn-row">
-        <button id="btn-save-policy" type="button" class="btn btn-secondary">保存安全策略</button>
-        <span id="policy-saved" class="saved-hint" aria-live="polite"></span>
-      </div>
-    </section>
-
-    <section class="card audit-card" aria-labelledby="sec-audit">
-      <div class="card-header">
-        <h2 id="sec-audit">本地审计日志</h2>
-        <div class="mini-actions">
-          <button id="btn-export-logs" type="button" class="btn btn-ghost">导出</button>
-          <button id="btn-clear-logs" type="button" class="btn btn-ghost">清空</button>
-        </div>
-      </div>
-      <div class="audit-meta-row">
-        <p id="audit-note" class="muted small">密码字段自动脱敏</p>
-        <label class="audit-retention">
-          <span id="lbl-audit-retention">自动清理</span>
-          <select id="select-audit-retention" aria-label="自动清理保留时长">
-            <option value="1">保留 1 小时</option>
-            <option value="8">保留 8 小时</option>
-            <option value="24">保留 1 天</option>
-            <option value="168" selected>保留 7 天</option>
-            <option value="720">保留 30 天</option>
-            <option value="0">手动清理</option>
-          </select>
-        </label>
-      </div>
-      <ul id="audit-list" class="audit-list" aria-live="polite"></ul>
-    </section>
+        <ul id="audit-list" class="audit-list" aria-live="polite"></ul>
+      </section>
+    </div>
 
     <footer class="footer">
-      <button id="btn-show-qs" type="button" class="link-btn hidden">查看示例提示词</button>
-      <p id="footer-text">安全硬边界：零 Shell · 零文件写入 · 零动态求值 · 零公网穿透 · 零自动热更新</p>
+      <p>127.0.0.1 only · Zero shell · Zero file writes · Zero eval</p>
     </footer>
   </div>
 

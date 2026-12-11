@@ -1,7 +1,6 @@
 /**
  * Pure Node.js PNG icon generator (zero external dependencies).
- * Renders 16x16, 48x48, and 128x128 RGBA PNG icons from hand-drawn contours.
- * Subpixel sampling keeps the curved tile and emblem crisp.
+ * Renders 16x16, 48x48, and 128x128 RGBA PNG icons for Browser MCP.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -42,8 +41,8 @@ function encodePng(width, height, rgba) {
   const ihdr = Buffer.alloc(13);
   ihdr.writeUInt32BE(width, 0);
   ihdr.writeUInt32BE(height, 4);
-  ihdr[8] = 8; // bit depth
-  ihdr[9] = 6; // RGBA
+  ihdr[8] = 8;
+  ihdr[9] = 6;
   ihdr[10] = 0;
   ihdr[11] = 0;
   ihdr[12] = 0;
@@ -63,235 +62,90 @@ function encodePng(width, height, rgba) {
   ]);
 }
 
-function clamp(value) {
-  return Math.max(0, Math.min(1, value));
+function clamp(v) {
+  return Math.max(0, Math.min(1, v));
 }
 
-function smoothstep(start, end, value) {
-  const t = clamp((value - start) / (end - start));
+function smoothstep(edge0, edge1, x) {
+  const t = clamp((x - edge0) / (edge1 - edge0));
   return t * t * (3 - 2 * t);
 }
 
-function mix(from, to, amount) {
-  return [
-    from[0] + (to[0] - from[0]) * amount,
-    from[1] + (to[1] - from[1]) * amount,
-    from[2] + (to[2] - from[2]) * amount,
-  ];
+function sdRoundedBox(px, py, bx, by, r) {
+  const qx = Math.abs(px) - bx + r;
+  const qy = Math.abs(py) - by + r;
+  return Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - r;
 }
 
-const OBSIDIAN = [17, 22, 34]; // #111622
-const NIGHT = [10, 13, 23];
-const RIM = [48, 54, 74]; // #30364a
-const RIM_LIGHT = [85, 91, 113]; // #555b71
-const INDIGO = [79, 70, 217]; // #4f46d9
-const LAVENDER = [167, 162, 255]; // #a7a2ff
-const ICE = [240, 245, 255];
-const SHADOW = [26, 24, 76];
-const EMERALD = [144, 230, 208];
+function samplePixel(u, v) {
+  // Normalized coords in [-1, 1]
+  const x = u * 2 - 1;
+  const y = v * 2 - 1;
 
-// Closed cubic contours in a shared 100-unit view box. The arch broadens
-// into two rounded feet, and the tilted ribbon joins them behind the face.
-function cubicOutline(start, curves) {
-  const edges = [];
-  let [x0, y0] = start;
-  for (const [x1, y1, x2, y2, x3, y3] of curves) {
-    let ax = x0;
-    let ay = y0;
-    for (let i = 1; i <= 12; i += 1) {
-      const t = i / 12;
-      const s = 1 - t;
-      const bx = s ** 3 * x0 + 3 * s * s * t * x1 + 3 * s * t * t * x2 + t ** 3 * x3;
-      const by = s ** 3 * y0 + 3 * s * s * t * y1 + 3 * s * t * t * y2 + t ** 3 * y3;
-      const dx = bx - ax;
-      const dy = by - ay;
-      edges.push({ ax, ay, by, dx, dy, inverseLengthSquared: 1 / (dx * dx + dy * dy) });
-      ax = bx;
-      ay = by;
-    }
-    x0 = x3;
-    y0 = y3;
-  }
-  return edges;
+  // Outer squircle badge
+  const dTile = sdRoundedBox(x, y, 0.9, 0.9, 0.34);
+  if (dTile > 0.02) return [0, 0, 0, 0];
+  const tileAlpha = 1 - smoothstep(-0.02, 0.02, dTile);
+
+  // Indigo -> Violet gradient background
+  const grad = clamp((u + v) * 0.5);
+  let r = 49 + (99 - 49) * grad;
+  let g = 46 + (102 - 46) * grad;
+  let b = 129 + (241 - 129) * grad;
+
+  // Subtle top highlight
+  const glow = Math.exp(-((x + 0.25) ** 2 + (y + 0.35) ** 2) * 2.2) * 0.18;
+  r += (255 - r) * glow;
+  g += (255 - g) * glow;
+  b += (255 - b) * glow;
+
+  // White browser window outline
+  const dWinOuter = sdRoundedBox(x, y, 0.58, 0.46, 0.14);
+  const dWinInner = sdRoundedBox(x, y - 0.05, 0.46, 0.29, 0.07);
+  const inWinFrame = (1 - smoothstep(-0.02, 0.02, dWinOuter)) * smoothstep(-0.02, 0.02, dWinInner);
+  const topBar = (1 - smoothstep(-0.02, 0.02, dWinOuter)) * (1 - smoothstep(-0.32, -0.28, y));
+  const winMask = clamp(Math.max(inWinFrame, topBar));
+
+  r = r * (1 - winMask) + 248 * winMask;
+  g = g * (1 - winMask) + 250 * winMask;
+  b = b * (1 - winMask) + 255 * winMask;
+
+  // Mint/Emerald MCP bridge node in center of browser window
+  const dNode = Math.hypot(x, y - 0.07) - 0.16;
+  const nodeAlpha = 1 - smoothstep(-0.02, 0.02, dNode);
+  r = r * (1 - nodeAlpha) + 52 * nodeAlpha;
+  g = g * (1 - nodeAlpha) + 211 * nodeAlpha;
+  b = b * (1 - nodeAlpha) + 153 * nodeAlpha;
+
+  return [Math.round(r), Math.round(g), Math.round(b), Math.round(tileAlpha * 255)];
 }
 
-const ARCH = cubicOutline([16, 70], [
-  [23, 50, 34, 29, 44, 19],
-  [47, 16, 52, 16, 56, 20],
-  [68, 31, 78, 50, 83, 69],
-  [85, 75, 82, 78, 77, 77],
-  [72, 76, 69, 73, 68, 68],
-  [64, 55, 57, 44, 51, 36],
-  [50, 35, 49, 35, 48, 37],
-  [40, 47, 33, 60, 27, 73],
-  [25, 78, 17, 79, 16, 74],
-  [15.5, 73, 15.5, 72, 16, 70],
-]);
-const CROSSBAR = cubicOutline([24, 64], [
-  [39, 59, 51, 54, 65, 53],
-  [69, 53, 71, 56, 71, 59],
-  [54, 60, 42, 67, 26, 71],
-  [23, 72, 22, 67, 24, 64],
-]);
-const ORBIT = cubicOutline([14, 70], [
-  [12, 82, 33, 90, 58, 85],
-  [75, 82, 88, 73, 90, 64],
-  [87, 71, 73, 78, 57, 81],
-  [37, 86, 17, 81, 14, 70],
-]);
-
-function sampleOutline(x, y, edges) {
-  let inside = false;
-  let distanceSquared = Infinity;
-  let nearestX = 0;
-  let nearestY = 0;
-  for (const { ax, ay, by, dx, dy, inverseLengthSquared } of edges) {
-    if ((ay > y) !== (by > y) && x < ax + dx * (y - ay) / dy) {
-      inside = !inside;
-    }
-    const offsetX = x - ax;
-    const offsetY = y - ay;
-    const t = clamp((offsetX * dx + offsetY * dy) * inverseLengthSquared);
-    const edgeX = offsetX - t * dx;
-    const edgeY = offsetY - t * dy;
-    const d2 = edgeX * edgeX + edgeY * edgeY;
-    if (d2 < distanceSquared) {
-      distanceSquared = d2;
-      nearestX = edgeX;
-      nearestY = edgeY;
-    }
-  }
-  const distance = Math.sqrt(distanceSquared);
-  const light = clamp((0.6 * nearestX + 0.8 * nearestY) / Math.max(distance, 0.001));
-  return { inside, distance, light };
-}
-
-function sampleTile(x, y, compact, rimWidth) {
-  const radius = compact ? 49 : 48;
-  const inset = radius - Math.sqrt(Math.sqrt((x - 50) ** 4 + (y - 50) ** 4));
-  if (inset < 0) return null;
-
-  if (inset < rimWidth) {
-    const light = smoothstep(125, 57, x * 0.56 + y);
-    return mix(RIM, RIM_LIGHT, light * (compact ? 0.45 : 0.9));
-  }
-  if (compact) return OBSIDIAN;
-
-  const light = Math.exp(-(((x - 38) / 43) ** 2 + ((y - 27) / 48) ** 2));
-  const base = mix(NIGHT, OBSIDIAN, smoothstep(102, 31, y));
-  return mix(base, RIM, light * 0.48);
-}
-
-function archColor(x, y, edge, compact) {
-  const elevation = smoothstep(77, 20, y);
-  if (compact) {
-    const body = mix(LAVENDER, ICE, 0.15 + elevation * 0.52);
-    return mix(body, INDIGO, smoothstep(52, 83, x) * 0.23);
-  }
-
-  const reflection = Math.exp(-(((x + y * 0.47 - 59) / 16) ** 2));
-  const face = mix(INDIGO, LAVENDER, 0.25 + elevation * 0.47 + reflection * 0.21);
-  const polished = mix(face, ICE, reflection * (0.3 + elevation * 0.36));
-  // The upper-left edges catch the light while the opposite bevel stays indigo.
-  const bevel = 1 - smoothstep(0.35, 2.8, edge.distance);
-  const edgeColor = mix(INDIGO, ICE, 0.17 + edge.light * 0.83);
-  return mix(polished, edgeColor, bevel * 0.76);
-}
-
-function sampleIcon(x, y, compact, rimWidth) {
-  let color = sampleTile(x, y, compact, rimWidth);
-  if (!color) return null;
-
-  if (compact) {
-    // Center the emblem at toolbar size, where it carries the icon on its own.
-    y -= 3;
-  } else {
-    const contactShadow = Math.exp(-(((x - 51) / 31) ** 2 + ((y - 87) / 4.5) ** 2));
-    color = mix(color, NIGHT, contactShadow * 0.8);
-
-    if (y > 63 && y < 88 && x > 12 && x < 91 && sampleOutline(x, y, ORBIT).inside) {
-      const orbitLight = smoothstep(15, 79, x);
-      color = mix(RIM, LAVENDER, 0.32 + orbitLight * 0.6);
-    }
-    const spark = Math.hypot(x - 89.5, y - 64.5);
-    if (spark < 1.65) {
-      color = mix(EMERALD, ICE, 0.6 * (1 - smoothstep(0, 1.65, spark)));
-    }
-  }
-
-  if (x < 14 || x > 88 || y < 16 || y > 82) return color;
-
-  const arch = sampleOutline(x, y, ARCH);
-  if (arch.inside) return archColor(x, y, arch, compact);
-
-  if (!compact && sampleOutline(x - 1.8, y - 2.6, ARCH).inside) {
-    color = mix(SHADOW, INDIGO, 0.42);
-  }
-
-  if (y >= 52 && y < 72 && x >= 22 && x <= 72) {
-    const ribbon = sampleOutline(x, y, CROSSBAR);
-    if (ribbon.inside) {
-      const face = mix(compact ? LAVENDER : INDIGO, LAVENDER, smoothstep(25, 62, x));
-      const edge = (1 - smoothstep(0.1, 1.15, ribbon.distance)) * ribbon.light;
-      color = mix(face, ICE, compact ? 0.23 : 0.15 + edge * 0.5);
-    }
-  }
-
-  return color;
-}
-
-function sampleOnlineDot(x, y, compact) {
-  const cx = compact ? 79 : 80;
-  const cy = compact ? 79 : 80;
-  const dotR = compact ? 13 : 11;
-  const ringR = compact ? 18.5 : 15.8;
-  const d = Math.hypot(x - cx, y - cy);
-  if (d > ringR) return null;
-  if (d > dotR) return [11, 16, 27]; // Crisp obsidian cutout ring
-  // Luminous Aurora Violet (#7c3aed -> #818cf8 -> #c4b5fd -> soft specular white)
-  const dx = (x - cx) / dotR;
-  const dy = (y - cy) / dotR;
-  const gradT = clamp(0.5 - dx * 0.42 - dy * 0.48, 0, 1);
-  let col = mix([124, 58, 237], [167, 139, 250], gradT);
-  const spec = Math.exp(-((dx + 0.34) ** 2 + (dy + 0.34) ** 2) * 5.2);
-  col = mix(col, [245, 243, 255], clamp(spec * 0.85, 0, 0.88));
-  return col;
-}
-
-function renderIcon(size, { onlineDot = false } = {}) {
+function renderIcon(size) {
   const rgba = Buffer.alloc(size * size * 4);
-  const compact = size === 16;
-  const samples = compact ? 8 : 4;
-  const rimWidth = compact ? 3.75 : Math.max(0.95, 62 / size);
-  const step = 100 / size;
-
+  const samples = 4;
   for (let y = 0; y < size; y += 1) {
     for (let x = 0; x < size; x += 1) {
-      let red = 0;
-      let green = 0;
-      let blue = 0;
-      let coverage = 0;
-
+      let sr = 0;
+      let sg = 0;
+      let sb = 0;
+      let sa = 0;
       for (let sy = 0; sy < samples; sy += 1) {
         for (let sx = 0; sx < samples; sx += 1) {
-          const fx = (x + (sx + 0.5) / samples) * step;
-          const fy = (y + (sy + 0.5) / samples) * step;
-          const color = (onlineDot && sampleOnlineDot(fx, fy, compact)) || sampleIcon(fx, fy, compact, rimWidth);
-          if (!color) continue;
-          red += color[0];
-          green += color[1];
-          blue += color[2];
-          coverage += 1;
+          const u = (x + (sx + 0.5) / samples) / size;
+          const v = (y + (sy + 0.5) / samples) / size;
+          const [pr, pg, pb, pa] = samplePixel(u, v);
+          sr += pr;
+          sg += pg;
+          sb += pb;
+          sa += pa;
         }
       }
-
-      // Average the covered samples for straight RGB and store coverage as alpha.
-      if (coverage === 0) continue;
-      const index = (y * size + x) * 4;
-      rgba[index] = Math.round(red / coverage);
-      rgba[index + 1] = Math.round(green / coverage);
-      rgba[index + 2] = Math.round(blue / coverage);
-      rgba[index + 3] = Math.round(255 * coverage / (samples * samples));
+      const n = samples * samples;
+      const idx = (y * size + x) * 4;
+      rgba[idx] = Math.round(sr / n);
+      rgba[idx + 1] = Math.round(sg / n);
+      rgba[idx + 2] = Math.round(sb / n);
+      rgba[idx + 3] = Math.round(sa / n);
     }
   }
   return encodePng(size, size, rgba);
@@ -300,12 +154,6 @@ function renderIcon(size, { onlineDot = false } = {}) {
 fs.mkdirSync(OUT_DIR, { recursive: true });
 for (const size of [16, 48, 128]) {
   const outPath = path.join(OUT_DIR, `icon-${size}.png`);
-  const png = renderIcon(size);
-  fs.writeFileSync(outPath, png);
-  console.log(`Generated ${outPath} (${size}x${size}, ${png.length} bytes)`);
-
-  const onPath = path.join(OUT_DIR, `icon-${size}-on.png`);
-  const onPng = renderIcon(size, { onlineDot: true });
-  fs.writeFileSync(onPath, onPng);
-  console.log(`Generated ${onPath} (${size}x${size}, ${onPng.length} bytes)`);
+  fs.writeFileSync(outPath, renderIcon(size));
+  console.log(`Generated ${outPath}`);
 }
