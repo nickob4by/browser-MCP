@@ -478,6 +478,12 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   assert.match(html, /id="btn-close-ai-tabs"/, "Expected one-click close AI tabs button in sidepanel.html");
   assert.match(html, /id="chk-bg-tabs"/, "Expected background tabs toggle in sidepanel.html");
   assert.match(html, /id="select-domain-mode"/, "Expected domain policy mode selector in sidepanel.html");
+  assert.match(swSrc, /groupTitle:\s*"antigravity"/, "Expected antigravity tab group in service-worker.js");
+  assert.match(swSrc, /groupTitle:\s*"opencode"/, "Expected opencode tab group in service-worker.js");
+  assert.match(swSrc, /groupTitle:\s*"codex"/, "Expected codex tab group in service-worker.js");
+  assert.match(html, /id="btn-hub-antigravity"/, "Expected Antigravity hub button in sidepanel.html");
+  assert.match(html, /id="btn-hub-opencode"/, "Expected OpenCode hub button in sidepanel.html");
+  assert.match(html, /id="btn-hub-codex"/, "Expected Codex hub button in sidepanel.html");
 });
 
 test("Multi-Agent Hub: enforces token auth and forwards concurrent client RPCs", async () => {

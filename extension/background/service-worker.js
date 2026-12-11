@@ -27,8 +27,15 @@ import {
   injectedType,
 } from "./dom-actions.js";
 
+const DEFAULT_HUBS = {
+  antigravity: { label: "Antigravity", port: 18765, groupTitle: "antigravity", groupColor: "purple", enabled: true },
+  opencode: { label: "OpenCode", port: 18767, groupTitle: "opencode", groupColor: "blue", enabled: true },
+  codex: { label: "Codex", port: 18768, groupTitle: "codex", groupColor: "green", enabled: true },
+};
+
 const DEFAULT_SETTINGS = {
   port: 18765,
+  hubs: DEFAULT_HUBS,
   token: "",
   autoConnect: false,
   permissionMode: "full", // "full" | "confirm" | "readonly"
@@ -42,7 +49,7 @@ const DEFAULT_SETTINGS = {
   auditRetentionHours: 168, // 0 = manual, 1, 8, 24, 168 (7d), 720 (30d)
   dismissedQuickstart: false,
   denylist: [],
-  uiLang: "auto", // "auto" | "zh" | "en"
+  uiLang: "en",
 };
 
 const ALLOWED_AUDIT_RETENTION_HOURS = new Set([0, 1, 8, 24, 168, 720]);
@@ -82,8 +89,7 @@ const AUDIT_PRUNE_ALARM = "antigravity-chrome-audit-prune";
 const IDLE_TAB_CLEANUP_ALARM = "antigravity-chrome-idle-tabs";
 const MAX_AUDIT_ENTRIES = 200;
 
-let socket = null;
-let heartbeatTimer = null;
+const hubSockets = new Map(); // hubId -> { ws, heartbeatTimer }
 const pendingApprovals = new Map();
 
 // Synchronous top-level MV3 setup
@@ -152,17 +158,44 @@ function sanitizeSettingsPatch(raw = {}) {
   if (["auto", "zh", "en"].includes(raw.uiLang)) {
     clean.uiLang = raw.uiLang;
   }
+  if (raw.hubs && typeof raw.hubs === "object") {
+    const cleanHubs = {};
+    for (const [hubId, def] of Object.entries(DEFAULT_HUBS)) {
+      const incoming = raw.hubs[hubId] || {};
+      const p = Number(incoming.port);
+      cleanHubs[hubId] = {
+        ...def,
+        port: Number.isInteger(p) && p >= 1024 && p <= 65535 ? p : def.port,
+        enabled: incoming.enabled !== undefined ? Boolean(incoming.enabled) : def.enabled,
+      };
+    }
+    clean.hubs = cleanHubs;
+  }
   return clean;
 }
 
 async function getSettings() {
   const { settings } = await chrome.storage.local.get({ settings: DEFAULT_SETTINGS });
-  return { ...DEFAULT_SETTINGS, ...(settings || {}) };
+  const mergedHubs = {};
+  for (const [hubId, def] of Object.entries(DEFAULT_HUBS)) {
+    mergedHubs[hubId] = { ...def, ...(settings?.hubs?.[hubId] || {}) };
+  }
+  if (settings?.port && !settings?.hubs?.antigravity?.port) {
+    mergedHubs.antigravity.port = settings.port;
+  }
+  return { ...DEFAULT_SETTINGS, ...(settings || {}), hubs: mergedHubs };
 }
 
 async function saveSettings(partial) {
   const current = await getSettings();
-  const next = { ...current, ...sanitizeSettingsPatch(partial) };
+  const sanitized = sanitizeSettingsPatch(partial);
+  const nextHubs = sanitized.hubs
+    ? sanitized.hubs
+    : current.hubs;
+  if (sanitized.port && !sanitized.hubs) {
+    nextHubs.antigravity = { ...nextHubs.antigravity, port: sanitized.port };
+  }
+  const next = { ...current, ...sanitized, hubs: nextHubs };
   await chrome.storage.local.set({ settings: next });
   await broadcastState();
   return next;
@@ -177,22 +210,48 @@ async function getRuntimeState() {
       lastError: "",
       connectedAt: null,
       pendingApproval: null,
+      hubs: {},
     },
   });
-  const liveConnected = Boolean(socket && socket.readyState === WebSocket.OPEN);
-  const liveConnecting = Boolean(socket && socket.readyState === WebSocket.CONNECTING);
-  if (runtimeState.connected !== liveConnected || runtimeState.connecting !== liveConnecting) {
-    const reconciled = {
-      ...runtimeState,
+  const prevHubs = runtimeState.hubs || {};
+  const nextHubs = {};
+  let anyConnected = false;
+  let anyConnecting = false;
+  let changed = false;
+
+  for (const hubId of Object.keys(DEFAULT_HUBS)) {
+    const entry = hubSockets.get(hubId);
+    const ws = entry?.ws || null;
+    const liveConnected = Boolean(ws && ws.readyState === WebSocket.OPEN);
+    const liveConnecting = Boolean(ws && ws.readyState === WebSocket.CONNECTING);
+    const prev = prevHubs[hubId] || { connected: false, connecting: false, lastError: "", connectedAt: null };
+    if (prev.connected !== liveConnected || prev.connecting !== liveConnecting) {
+      changed = true;
+    }
+    nextHubs[hubId] = {
+      ...prev,
       connected: liveConnected,
       connecting: liveConnecting,
       ...(liveConnected ? {} : { connectedAt: null }),
+    };
+    if (liveConnected) anyConnected = true;
+    if (liveConnecting) anyConnecting = true;
+  }
+
+  const liveAnyConnecting = anyConnecting && !anyConnected;
+  if (changed || runtimeState.connected !== anyConnected || runtimeState.connecting !== liveAnyConnecting) {
+    const reconciled = {
+      ...runtimeState,
+      connected: anyConnected,
+      connecting: liveAnyConnecting,
+      hubs: nextHubs,
+      ...(anyConnected ? {} : { connectedAt: null }),
     };
     await chrome.storage.session.set({ runtimeState: reconciled });
     await updateActionBadge(reconciled);
     return reconciled;
   }
-  return runtimeState;
+  return { ...runtimeState, hubs: nextHubs };
 }
 
 async function updateRuntimeState(partial) {
@@ -336,9 +395,14 @@ async function reconcileManagedTabs() {
 async function getAntigravityGroupTabIds(allTabs = null) {
   if (!chrome.tabGroups?.query) return [];
   try {
-    const groups = await chrome.tabGroups.query({ title: ANTIGRAVITY_GROUP_TITLE });
-    if (!groups.length) return [];
-    const groupIds = new Set(groups.map((g) => g.id));
+    const titles = new Set([
+      ...Object.values(DEFAULT_HUBS).map((h) => h.groupTitle),
+      "AI",
+      "Antigravity",
+    ]);
+    const allGroups = await chrome.tabGroups.query({});
+    const groupIds = new Set(allGroups.filter((g) => titles.has(g.title)).map((g) => g.id));
+    if (groupIds.size === 0) return [];
     const tabs = allTabs || (await chrome.tabs.query({}));
     return tabs.filter((t) => t.id && !t.pinned && groupIds.has(t.groupId)).map((t) => t.id);
   } catch {
@@ -666,9 +730,11 @@ function resolveUiLang(settings) {
   }
 }
 
-async function ensureAntigravityTabGroup(tabId, settings) {
+async function ensureAntigravityTabGroup(tabId, settings, agentCtx = null) {
   if (!settings?.autoTabGroup || !Number.isInteger(tabId) || tabId <= 0) return null;
   if (!chrome.tabs?.group) return null;
+  const groupTitle = agentCtx?.groupTitle || ANTIGRAVITY_GROUP_TITLE;
+  const groupColor = agentCtx?.groupColor || "purple";
   try {
     const tab = await chrome.tabs.get(tabId);
     if (!tab || tab.pinned) return null; // Chrome cannot group pinned tabs
@@ -677,7 +743,7 @@ async function ensureAntigravityTabGroup(tabId, settings) {
     if (chrome.tabGroups?.query) {
       const groups = await chrome.tabGroups.query({
         windowId: tab.windowId,
-        title: ANTIGRAVITY_GROUP_TITLE,
+        title: groupTitle,
       });
       if (groups.length > 0) {
         targetGroupId = groups[0].id;
@@ -690,8 +756,8 @@ async function ensureAntigravityTabGroup(tabId, settings) {
       }
       if (chrome.tabGroups?.update) {
         await chrome.tabGroups.update(targetGroupId, {
-          title: ANTIGRAVITY_GROUP_TITLE,
-          color: "purple",
+          title: groupTitle,
+          color: groupColor,
           collapsed: false,
         });
       }
@@ -704,8 +770,8 @@ async function ensureAntigravityTabGroup(tabId, settings) {
     });
     if (chrome.tabGroups?.update) {
       await chrome.tabGroups.update(newGroupId, {
-        title: ANTIGRAVITY_GROUP_TITLE,
-        color: "purple",
+        title: groupTitle,
+        color: groupColor,
         collapsed: false,
       });
     }
@@ -715,12 +781,13 @@ async function ensureAntigravityTabGroup(tabId, settings) {
   }
 }
 
-async function maybeShowHud(tabId, settings, zhText, enText) {
+async function maybeShowHud(tabId, settings, zhText, enText, agentCtx = null) {
   if (!settings.showHud) return;
-  const lang = resolveUiLang(settings);
-  const action = lang === "en" ? enText || zhText : zhText || enText;
+  const action = enText || zhText;
   try {
-    await runInTab(tabId, injectedShowHud, [{ action, lang }]);
+    await runInTab(tabId, injectedShowHud, [
+      { action, agentLabel: agentCtx?.label || "" },
+    ]);
   } catch {}
 }
 
@@ -735,7 +802,7 @@ async function clearHudOnActiveTabs() {
   } catch {}
 }
 
-async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
+async function executeTool(tool, args = {}, { skipApproval = false, agentCtx = null } = {}) {
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
 
   if (state.killSwitchActive && tool !== "browser_status") {
@@ -836,7 +903,7 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
       const subArgs = { ...(step.params || {}), tabId: step.params?.tabId || currentTabId };
 
       try {
-        const res = await executeTool(subTool, subArgs, { skipApproval: true });
+        const res = await executeTool(subTool, subArgs, { skipApproval: true, agentCtx });
         if (res?.tabId) currentTabId = res.tabId;
         if (res?.url) lastMeta.url = res.url;
         if (res?.title) lastMeta.title = res.title;
@@ -915,7 +982,7 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
         let createdTab = null;
         try {
           createdTab = await chrome.tabs.create({ url: targetUrl, active: false });
-          await ensureAntigravityTabGroup(createdTab.id, settings);
+          await ensureAntigravityTabGroup(createdTab.id, settings, agentCtx);
           const loaded = await waitForTabComplete(createdTab.id, 18_000);
           assertTabAccessible(loaded, settings);
           const extracted = await runInTab(createdTab.id, injectedReadPage, [
@@ -962,10 +1029,10 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
     });
     const prevManaged = await getManagedAiTabIds();
     await saveManagedAiTabIds([...prevManaged, created.id]);
-    await ensureAntigravityTabGroup(created.id, settings);
+    await ensureAntigravityTabGroup(created.id, settings, agentCtx);
     await broadcastState();
     const finalTab = args.waitForLoad === false ? created : await waitForTabComplete(created.id);
-    await maybeShowHud(finalTab.id, settings, "已打开新标签页", "Opened tab");
+    await maybeShowHud(finalTab.id, settings, "已打开新标签页", "Opened tab", agentCtx);
     return {
       ok: true,
       tabId: finalTab.id,
@@ -1004,41 +1071,41 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
   if (tool === "browser_navigate") {
     assertUrlPermitted(args.url, settings);
 
-    await ensureAntigravityTabGroup(tab.id, settings);
+    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
     await chrome.tabs.update(tab.id, { url: args.url });
     const finalTab = args.waitForLoad === false ? await chrome.tabs.get(tab.id) : await waitForTabComplete(tab.id);
-    await maybeShowHud(finalTab.id, settings, "正在导航页面", "Navigated page");
+    await maybeShowHud(finalTab.id, settings, "正在导航页面", "Navigated page", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || args.url };
   }
 
   if (tool === "browser_go_back") {
-    await ensureAntigravityTabGroup(tab.id, settings);
+    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
     await chrome.tabs.goBack(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
-    await maybeShowHud(finalTab.id, settings, "已返回上一页", "Navigated back");
+    await maybeShowHud(finalTab.id, settings, "已返回上一页", "Navigated back", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   if (tool === "browser_go_forward") {
-    await ensureAntigravityTabGroup(tab.id, settings);
+    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
     await chrome.tabs.goForward(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
-    await maybeShowHud(finalTab.id, settings, "已前进下一页", "Navigated forward");
+    await maybeShowHud(finalTab.id, settings, "已前进下一页", "Navigated forward", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   if (tool === "browser_reload") {
     assertTabAccessible(tab, settings);
-    await ensureAntigravityTabGroup(tab.id, settings);
+    await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
     await chrome.tabs.reload(tab.id, { bypassCache: Boolean(args.bypassCache) });
     const finalTab = await waitForTabComplete(tab.id, 15_000);
-    await maybeShowHud(finalTab.id, settings, "已刷新页面", "Reloaded page");
+    await maybeShowHud(finalTab.id, settings, "已刷新页面", "Reloaded page", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || "" };
   }
 
   // All page-inspection and DOM-interaction tools enforce strict http(s) + denylist check
   assertTabAccessible(tab, settings);
-  await ensureAntigravityTabGroup(tab.id, settings);
+  await ensureAntigravityTabGroup(tab.id, settings, agentCtx);
 
   if (tool === "browser_screenshot") {
     if (!tab.active) {
@@ -1051,7 +1118,7 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
       ...(format === "jpeg" ? { quality: Math.min(Math.max(Number(args.quality) || 85, 10), 100) } : {}),
     });
     const base64 = dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
-    await maybeShowHud(tab.id, settings, "已捕获页面截图", "Captured screenshot");
+    await maybeShowHud(tab.id, settings, "已捕获页面截图", "Captured screenshot", agentCtx);
     return {
       ok: true,
       tabId: tab.id,
@@ -1063,60 +1130,60 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
   }
 
   if (tool === "browser_snapshot") {
-    await maybeShowHud(tab.id, settings, "正在分析页面交互元素", "Scanning page structure");
+    await maybeShowHud(tab.id, settings, "正在分析页面交互元素", "Scanning page structure", agentCtx);
     const res = await runInTab(tab.id, injectedSnapshot, [args]);
     return { ok: true, tabId: tab.id, ...res };
   }
 
   if (tool === "browser_read_page") {
-    await maybeShowHud(tab.id, settings, "正在读取页面正文", "Reading page text");
+    await maybeShowHud(tab.id, settings, "正在读取页面正文", "Reading page text", agentCtx);
     const res = await runInTab(tab.id, injectedReadPage, [args]);
     return { ok: true, tabId: tab.id, ...res };
   }
 
   if (tool === "browser_click") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `点击元素 ${target}`, `Click ${target}`);
+    await maybeShowHud(tab.id, settings, `点击元素 ${target}`, `Click ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedClick, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_type") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `正在输入内容 → ${target}`, `Type → ${target}`);
+    await maybeShowHud(tab.id, settings, `正在输入内容 → ${target}`, `Type → ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedType, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_fill_form") {
     const count = args.fields?.length || 0;
-    await maybeShowHud(tab.id, settings, `正在填写表单（${count} 项）`, `Fill form (${count} fields)`);
+    await maybeShowHud(tab.id, settings, `正在填写表单（${count} 项）`, `Fill form (${count} fields)`, agentCtx);
     const res = await runInTab(tab.id, injectedFillForm, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_select") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `选择下拉项 → ${target}`, `Select → ${target}`);
+    await maybeShowHud(tab.id, settings, `选择下拉项 → ${target}`, `Select → ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedSelect, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_press_key") {
-    await maybeShowHud(tab.id, settings, `模拟按键 ${args.key}`, `Key ${args.key}`);
+    await maybeShowHud(tab.id, settings, `模拟按键 ${args.key}`, `Key ${args.key}`, agentCtx);
     const res = await runInTab(tab.id, injectedPressKey, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_hover") {
     const target = args.ref || args.selector;
-    await maybeShowHud(tab.id, settings, `悬停元素 ${target}`, `Hover ${target}`);
+    await maybeShowHud(tab.id, settings, `悬停元素 ${target}`, `Hover ${target}`, agentCtx);
     const res = await runInTab(tab.id, injectedHover, [args]);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_scroll") {
-    await maybeShowHud(tab.id, settings, "滚动浏览页面", "Scroll page");
+    await maybeShowHud(tab.id, settings, "滚动浏览页面", "Scroll page", agentCtx);
     const res = await runInTab(tab.id, injectedScroll, [args]);
     return { ...res, tabId: tab.id };
   }
@@ -1142,25 +1209,59 @@ async function executeTool(tool, args = {}, { skipApproval = false } = {}) {
   throw new Error(`Unsupported tool: ${tool}`);
 }
 
-function stopHeartbeat() {
-  if (heartbeatTimer) {
-    clearInterval(heartbeatTimer);
-    heartbeatTimer = null;
+function stopHeartbeat(hubId = null) {
+  if (hubId) {
+    const entry = hubSockets.get(hubId);
+    if (entry?.heartbeatTimer) {
+      clearInterval(entry.heartbeatTimer);
+      entry.heartbeatTimer = null;
+    }
+    return;
+  }
+  for (const id of hubSockets.keys()) {
+    stopHeartbeat(id);
   }
 }
 
-function disconnectBridge(reason = "") {
-  stopHeartbeat();
-  if (socket) {
-    const old = socket;
-    socket = null;
-    try {
-      old.close(1000, reason || "User disconnected");
-    } catch {}
+function disconnectBridge(hubIdOrReason = "", maybeReason = "") {
+  const isSpecificHub = hubIdOrReason && Object.prototype.hasOwnProperty.call(DEFAULT_HUBS, hubIdOrReason);
+  if (isSpecificHub) {
+    const hubId = hubIdOrReason;
+    const reason = maybeReason || "User disconnected";
+    stopHeartbeat(hubId);
+    const entry = hubSockets.get(hubId);
+    if (entry?.ws) {
+      hubSockets.delete(hubId);
+      try {
+        entry.ws.close(1000, reason);
+      } catch {}
+    }
+    return;
+  }
+  const reason = hubIdOrReason || "User disconnected";
+  for (const id of Array.from(hubSockets.keys())) {
+    disconnectBridge(id, reason);
   }
 }
 
-async function connectBridge() {
+async function setHubRuntime(hubId, patch) {
+  const cur = await getRuntimeState();
+  const prevHubs = cur.hubs || {};
+  const nextHubs = {
+    ...prevHubs,
+    [hubId]: { ...(prevHubs[hubId] || {}), ...patch },
+  };
+  const anyConnected = Object.values(nextHubs).some((h) => h.connected);
+  const anyConnecting = Object.values(nextHubs).some((h) => h.connecting) && !anyConnected;
+  return updateRuntimeState({
+    hubs: nextHubs,
+    connected: anyConnected,
+    connecting: anyConnecting,
+    ...(anyConnected ? { connectedAt: cur.connectedAt || new Date().toISOString() } : { connectedAt: null }),
+  });
+}
+
+async function connectBridge(hubId = "antigravity") {
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
   if (state.killSwitchActive) {
     throw new Error("Kill Switch is active. Release Kill Switch before connecting.");
@@ -1168,22 +1269,33 @@ async function connectBridge() {
   if (!settings.token || settings.token.trim().length < 16) {
     throw new Error("Please enter the Pairing Token from your local MCP server first.");
   }
-  const port = Number(settings.port) || 18765;
+  const hubCfg = settings.hubs?.[hubId] || DEFAULT_HUBS[hubId] || DEFAULT_HUBS.antigravity;
+  const port = Number(hubCfg.port) || 18765;
   if (!Number.isInteger(port) || port < 1024 || port > 65535) {
-    throw new Error("Port must be an integer between 1024 and 65535.");
+    throw new Error(`Port for ${hubCfg.label} must be between 1024 and 65535.`);
   }
 
-  if (socket && socket.readyState === WebSocket.OPEN) {
-    return { ok: true, alreadyConnected: true };
+  const existing = hubSockets.get(hubId);
+  if (existing?.ws && existing.ws.readyState === WebSocket.OPEN) {
+    return { ok: true, hubId, alreadyConnected: true };
   }
 
-  disconnectBridge("Reconnecting");
-  await updateRuntimeState({ connecting: true, lastError: "" });
+  disconnectBridge(hubId, "Reconnecting");
+  await setHubRuntime(hubId, { connecting: true, lastError: "" });
+  await updateRuntimeState({ lastError: "" });
 
   // STRICT SECURITY INVARIANT: Connect ONLY to 127.0.0.1 loopback, never pass token in URL
   const wsUrl = `ws://127.0.0.1:${port}/bridge`;
   const ws = new WebSocket(wsUrl);
-  socket = ws;
+  const entry = { ws, heartbeatTimer: null };
+  hubSockets.set(hubId, entry);
+
+  const agentCtx = {
+    hubId,
+    label: hubCfg.label,
+    groupTitle: hubCfg.groupTitle,
+    groupColor: hubCfg.groupColor,
+  };
 
   ws.addEventListener("open", () => {
     ws.send(
@@ -1204,16 +1316,16 @@ async function connectBridge() {
     }
 
     if (msg.type === "auth_ok") {
-      await updateRuntimeState({
+      await setHubRuntime(hubId, {
         connected: true,
         connecting: false,
         lastError: "",
         connectedAt: new Date().toISOString(),
       });
       await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
-      stopHeartbeat();
-      heartbeatTimer = setInterval(() => {
-        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+      stopHeartbeat(hubId);
+      entry.heartbeatTimer = setInterval(() => {
+        if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "ping", ts: Date.now() }));
         }
       }, 20_000);
@@ -1221,26 +1333,27 @@ async function connectBridge() {
     }
 
     if (msg.type === "auth_error") {
-      await updateRuntimeState({
+      await setHubRuntime(hubId, {
         connected: false,
         connecting: false,
         lastError: msg.error || "Invalid Pairing Token.",
       });
-      disconnectBridge("Auth failed");
+      await updateRuntimeState({ lastError: msg.error || "Invalid Pairing Token." });
+      disconnectBridge(hubId, "Auth failed");
       return;
     }
 
     if (msg.type === "request" && msg.id != null) {
       const started = Date.now();
       try {
-        const result = await executeTool(msg.tool, msg.args);
-        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+        const result = await executeTool(msg.tool, msg.args, { agentCtx });
+        if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "response", id: msg.id, ok: true, result }));
         }
         if (msg.tool !== "browser_status") {
-          // Pass execution result so password inputs targeted by ref are guaranteed redacted
           const safeArgs = redactArgsForAudit(msg.tool, msg.args, result);
           await appendAuditLog({
+            agent: agentCtx.label,
             tool: msg.tool,
             ok: true,
             durationMs: Date.now() - started,
@@ -1251,11 +1364,12 @@ async function connectBridge() {
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
-        if (socket === ws && ws.readyState === WebSocket.OPEN) {
+        if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "response", id: msg.id, ok: false, error: errMsg }));
         }
         const safeArgs = redactArgsForAudit(msg.tool, msg.args);
         await appendAuditLog({
+          agent: agentCtx.label,
           tool: msg.tool,
           ok: false,
           durationMs: Date.now() - started,
@@ -1267,30 +1381,37 @@ async function connectBridge() {
   });
 
   ws.addEventListener("close", async (ev) => {
-    if (socket === ws) {
-      socket = null;
-      stopHeartbeat();
+    if (hubSockets.get(hubId)?.ws === ws) {
+      hubSockets.delete(hubId);
+      stopHeartbeat(hubId);
       const cur = await getRuntimeState();
-      await updateRuntimeState({
+      const prevErr = cur.hubs?.[hubId]?.lastError || "";
+      await setHubRuntime(hubId, {
         connected: false,
         connecting: false,
         connectedAt: null,
-        lastError:
-          cur.lastError || (ev.code === 4003 ? "Pairing Token verification failed" : ev.reason || ""),
+        lastError: prevErr || (ev.code === 4003 ? "Pairing Token verification failed" : ev.reason || ""),
       });
     }
   });
 
   ws.addEventListener("error", async () => {
-    if (socket === ws) {
-      await updateRuntimeState({
+    if (hubSockets.get(hubId)?.ws === ws) {
+      await setHubRuntime(hubId, {
         connected: false,
         connecting: false,
-        lastError: `Cannot reach local MCP server at 127.0.0.1:${port}. Ensure Antigravity / MCP server is running.`,
+        lastError: `Cannot reach ${hubCfg.label} at 127.0.0.1:${port}.`,
       });
     }
   });
 
+  return { ok: true, hubId };
+}
+
+async function connectAllHubs() {
+  const settings = await getSettings();
+  const ids = Object.keys(DEFAULT_HUBS).filter((id) => settings.hubs?.[id]?.enabled !== false);
+  await Promise.all(ids.map((id) => connectBridge(id).catch(() => {})));
   return { ok: true };
 }
 
@@ -1335,7 +1456,7 @@ chrome.runtime.onStartup.addListener(async () => {
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
   await syncIdleCleanupAlarm(settings.idleCloseMinutes);
   if (!state.killSwitchActive && settings.autoConnect && settings.token) {
-    await connectBridge().catch(() => {});
+    await connectAllHubs().catch(() => {});
   }
 });
 
@@ -1375,8 +1496,11 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (alarm.name !== RECONNECT_ALARM) return;
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
   if (state.killSwitchActive || !settings.autoConnect || !settings.token) return;
-  if (!socket || socket.readyState === WebSocket.CLOSED) {
-    await connectBridge().catch(() => {});
+  for (const hubId of Object.keys(DEFAULT_HUBS)) {
+    const entry = hubSockets.get(hubId);
+    if (!entry?.ws || entry.ws.readyState === WebSocket.CLOSED) {
+      await connectBridge(hubId).catch(() => {});
+    }
   }
 });
 
@@ -1432,22 +1556,49 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         return;
       }
 
-      if (message?.type === "CONNECT") {
+      if (message?.type === "CONNECT" || message?.type === "CONNECT_HUB") {
+        const hubId = message.hubId || message.payload?.hubId || "antigravity";
         if (message.payload) {
-          await saveSettings(message.payload);
+          const patch = { ...message.payload };
+          if (patch.port && !patch.hubs) {
+            const cur = await getSettings();
+            patch.hubs = {
+              ...cur.hubs,
+              [hubId]: { ...cur.hubs[hubId], port: Number(patch.port) },
+            };
+          }
+          await saveSettings(patch);
         }
         await updateRuntimeState({ killSwitchActive: false });
-        const res = await connectBridge();
+        const res = await connectBridge(hubId);
         sendResponse(res);
         return;
       }
 
-      if (message?.type === "DISCONNECT") {
+      if (message?.type === "CONNECT_ALL") {
+        if (message.payload) {
+          await saveSettings(message.payload);
+        }
+        await updateRuntimeState({ killSwitchActive: false });
+        const res = await connectAllHubs();
+        sendResponse(res);
+        return;
+      }
+
+      if (message?.type === "DISCONNECT_HUB") {
+        const hubId = message.hubId || "antigravity";
+        disconnectBridge(hubId, "Disconnected by user");
+        await setHubRuntime(hubId, { connected: false, connecting: false, lastError: "" });
+        sendResponse({ ok: true, hubId });
+        return;
+      }
+
+      if (message?.type === "DISCONNECT" || message?.type === "DISCONNECT_ALL") {
         await saveSettings({ autoConnect: false });
         await chrome.alarms.clear(RECONNECT_ALARM);
         disconnectBridge("Disconnected by user");
         await clearHudOnActiveTabs();
-        await updateRuntimeState({ connected: false, connecting: false, lastError: "" });
+        await updateRuntimeState({ connected: false, connecting: false, lastError: "", hubs: {} });
         sendResponse({ ok: true });
         return;
       }

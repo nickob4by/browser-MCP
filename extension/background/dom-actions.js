@@ -15,7 +15,8 @@ export function injectedShowHud(payload) {
   const HOST_ID = "__chrome_mcp_pilot_hud__";
   const opts = typeof payload === "string" ? { action: payload } : payload || {};
   const action = String(opts.action || "Active");
-  const bannerTitle = "Automated by AI";
+  const agentLabel = String(opts.agentLabel || "").trim();
+  const bannerTitle = agentLabel ? `Automated by ${agentLabel}` : "Automated by AI";
   const stopLabel = "■ Stop (Esc)";
 
   const triggerAbort = () => {

@@ -57,10 +57,10 @@
     <div id="panel-connect" class="tab-panel">
       <section class="card">
         <div class="card-header">
-          <h2>Local Hub Pairing</h2>
+          <h2>Pairing Token</h2>
           <span id="badge-token-step" class="badge badge-step">Step 1</span>
         </div>
-        <p class="muted small">Paste your 64-char token (from <code>--print-token</code>) to connect Chrome to all local AI agents.</p>
+        <p class="muted small">Shared 64-char token (from <code>--print-token</code>) for all local AI hubs.</p>
 
         <div class="input-with-btn">
           <input id="input-token" type="password" autocomplete="off" spellcheck="false" placeholder="Paste 64-character pairing token">
@@ -68,24 +68,18 @@
         </div>
 
         <div class="btn-row">
-          <button id="btn-connect" type="button" class="btn btn-primary">Connect</button>
-          <button id="btn-disconnect" type="button" class="btn btn-secondary hidden">Disconnect</button>
+          <button id="btn-connect" type="button" class="btn btn-primary">Connect All Hubs</button>
+          <button id="btn-disconnect" type="button" class="btn btn-secondary hidden">Disconnect All</button>
         </div>
         <p id="conn-error" class="error-text hidden" role="alert"></p>
 
         <details class="connection-details">
           <summary>Advanced Settings</summary>
-          <div class="field-grid">
-            <label class="field">
-              <span>WebSocket Port</span>
-              <input id="input-port" type="number" min="1024" max="65535" value="18765" inputmode="numeric">
-            </label>
-            <div class="field">
-              <label for="input-ext-id">Extension ID</label>
-              <div class="input-with-btn">
-                <input id="input-ext-id" type="text" readonly>
-                <button id="btn-copy-ext-id" type="button" class="btn btn-ghost">Copy</button>
-              </div>
+          <div class="field">
+            <label for="input-ext-id">Extension ID</label>
+            <div class="input-with-btn">
+              <input id="input-ext-id" type="text" readonly>
+              <button id="btn-copy-ext-id" type="button" class="btn btn-ghost">Copy</button>
             </div>
           </div>
           <label class="toggle-row">
@@ -97,15 +91,66 @@
 
       <section class="card">
         <div class="card-header">
-          <h2>Connect Any AI Agent</h2>
-          <span class="badge">Multi-Agent Hub</span>
+          <h2>Local Pairing Hubs</h2>
+          <span class="badge">Isolated Tab Groups</span>
         </div>
-        <p class="muted small">Copy a prompt and paste it to any AI agent to auto-configure Chrome MCP:</p>
 
-        <div class="agent-pills" role="tablist" aria-label="Agent config format">
+        <div class="hub-list">
+          <div class="hub-row" data-hub="antigravity">
+            <div class="hub-info">
+              <span class="hub-dot hub-dot-purple" aria-hidden="true"></span>
+              <div>
+                <div class="hub-title">Antigravity</div>
+                <div class="hub-sub">Group: <code>antigravity</code> · <span id="hub-status-antigravity">Offline</span></div>
+              </div>
+            </div>
+            <div class="hub-controls">
+              <input id="input-port-antigravity" class="hub-port" type="number" min="1024" max="65535" value="18765" aria-label="Antigravity port">
+              <button id="btn-hub-antigravity" type="button" class="btn btn-compact btn-primary" data-hub="antigravity">Connect</button>
+            </div>
+          </div>
+
+          <div class="hub-row" data-hub="opencode">
+            <div class="hub-info">
+              <span class="hub-dot hub-dot-blue" aria-hidden="true"></span>
+              <div>
+                <div class="hub-title">OpenCode</div>
+                <div class="hub-sub">Group: <code>opencode</code> · <span id="hub-status-opencode">Offline</span></div>
+              </div>
+            </div>
+            <div class="hub-controls">
+              <input id="input-port-opencode" class="hub-port" type="number" min="1024" max="65535" value="18767" aria-label="OpenCode port">
+              <button id="btn-hub-opencode" type="button" class="btn btn-compact btn-primary" data-hub="opencode">Connect</button>
+            </div>
+          </div>
+
+          <div class="hub-row" data-hub="codex">
+            <div class="hub-info">
+              <span class="hub-dot hub-dot-green" aria-hidden="true"></span>
+              <div>
+                <div class="hub-title">Codex</div>
+                <div class="hub-sub">Group: <code>codex</code> · <span id="hub-status-codex">Offline</span></div>
+              </div>
+            </div>
+            <div class="hub-controls">
+              <input id="input-port-codex" class="hub-port" type="number" min="1024" max="65535" value="18768" aria-label="Codex port">
+              <button id="btn-hub-codex" type="button" class="btn btn-compact btn-primary" data-hub="codex">Connect</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <h2>Connect Any AI Agent</h2>
+          <span class="badge">Per-Hub Port</span>
+        </div>
+        <p class="muted small">Copy a prompt and paste it to that AI agent to configure its dedicated hub:</p>
+
+        <div class="agent-pills" role="tablist" aria-label="Agent prompt">
           <button type="button" class="agent-pill active" data-agent="antigravity">Antigravity</button>
-          <button type="button" class="agent-pill" data-agent="codex">Codex</button>
           <button type="button" class="agent-pill" data-agent="opencode">OpenCode</button>
+          <button type="button" class="agent-pill" data-agent="codex">Codex</button>
           <button type="button" class="agent-pill" data-agent="claude">Claude</button>
         </div>
 

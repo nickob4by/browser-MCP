@@ -38,10 +38,27 @@ const els = {
   btnConnect: document.getElementById("btn-connect"),
   btnDisconnect: document.getElementById("btn-disconnect"),
   connError: document.getElementById("conn-error"),
-  inputPort: document.getElementById("input-port"),
   inputExtId: document.getElementById("input-ext-id"),
   btnCopyExtId: document.getElementById("btn-copy-ext-id"),
   chkAutoconnect: document.getElementById("chk-autoconnect"),
+
+  hubRows: {
+    antigravity: {
+      port: document.getElementById("input-port-antigravity"),
+      status: document.getElementById("hub-status-antigravity"),
+      btn: document.getElementById("btn-hub-antigravity"),
+    },
+    opencode: {
+      port: document.getElementById("input-port-opencode"),
+      status: document.getElementById("hub-status-opencode"),
+      btn: document.getElementById("btn-hub-opencode"),
+    },
+    codex: {
+      port: document.getElementById("input-port-codex"),
+      status: document.getElementById("hub-status-codex"),
+      btn: document.getElementById("btn-hub-codex"),
+    },
+  },
 
   agentPills: Array.from(document.querySelectorAll(".agent-pill")),
   agentConfigCode: document.getElementById("agent-config-code"),
@@ -77,13 +94,19 @@ function sendBg(msg) {
   return chrome.runtime.sendMessage(msg).catch((err) => ({ ok: false, error: err?.message || "Extension error" }));
 }
 
-function getAgentConfigText(agent, port) {
-  const p = String(port || 18765);
+function getHubPort(hubId) {
+  const defaults = { antigravity: 18765, opencode: 18767, codex: 18768, claude: 18765 };
+  const row = els.hubRows[hubId];
+  return Number(row?.port?.value) || defaults[hubId] || 18765;
+}
+
+function getAgentConfigText(agent) {
+  const p = String(getHubPort(agent));
   const serverPath = "D:/Antigravity-Chrome/server/index.mjs";
   const targetHint = {
     antigravity: "your Antigravity MCP config (~/.gemini/config/mcp_config.json)",
-    codex: "your Codex MCP config (~/.codex/config.toml)",
     opencode: "your OpenCode MCP config (opencode.json)",
+    codex: "your Codex MCP config (~/.codex/config.toml)",
     claude: "your Claude MCP config (claude_desktop_config.json or .mcp.json)",
   }[agent] || "your MCP config";
 
@@ -91,8 +114,7 @@ function getAgentConfigText(agent, port) {
 }
 
 function renderAgentConfig() {
-  const port = Number(els.inputPort.value) || 18765;
-  els.agentConfigCode.textContent = getAgentConfigText(activeAgent, port);
+  els.agentConfigCode.textContent = getAgentConfigText(activeAgent);
 }
 
 function switchTab(tabName) {
@@ -165,7 +187,8 @@ function renderAuditLogs(logs) {
     top.className = "audit-top";
     const tool = document.createElement("span");
     tool.className = "mono";
-    tool.textContent = `${entry.ok === false ? "✗ " : "✓ "}${entry.tool || "action"}`;
+    const agentPrefix = entry.agent ? `[${entry.agent}] ` : "";
+    tool.textContent = `${entry.ok === false ? "✗ " : "✓ "}${agentPrefix}${entry.tool || "action"}`;
     const time = document.createElement("span");
     time.className = "audit-time";
     time.textContent = entry.ts ? new Date(entry.ts).toLocaleTimeString() : "";
@@ -194,32 +217,27 @@ function renderState(payload) {
   if (!settings || !rs) return;
 
   if (extensionId) els.inputExtId.value = extensionId;
-  if (document.activeElement !== els.inputPort) {
-    els.inputPort.value = String(settings.port || 18765);
-    function resolveEffectiveTheme(pref) {
-  if (pref === "light" || pref === "dark") return pref;
-  return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-}
-
-function applyTheme(pref) {
-  const effective = resolveEffectiveTheme(pref);
-  document.documentElement.dataset.theme = effective;
-  els.btnTheme.textContent = effective === "dark" ? "Light" : "Dark";
-}
-
-chrome.storage.local.get(["uiTheme"], ({ uiTheme }) => {
-  applyTheme(uiTheme || "system");
-});
-
-els.btnTheme.addEventListener("click", () => {
-  const current = document.documentElement.dataset.theme === "dark" ? "dark" : "light";
-  const next = current === "dark" ? "light" : "dark";
-  applyTheme(next);
-  chrome.storage.local.set({ uiTheme: next });
-});
-
-renderAgentConfig();
+  for (const [hubId, row] of Object.entries(els.hubRows)) {
+    const cfgPort = settings.hubs?.[hubId]?.port;
+    if (cfgPort && document.activeElement !== row.port) {
+      row.port.value = String(cfgPort);
+    }
+    const hubState = rs.hubs?.[hubId] || {};
+    if (hubState.connected) {
+      row.status.textContent = "Connected";
+      row.btn.textContent = "Disconnect";
+      row.btn.className = "btn btn-compact btn-secondary";
+    } else if (hubState.connecting) {
+      row.status.textContent = "Connecting...";
+      row.btn.textContent = "Connecting";
+      row.btn.className = "btn btn-compact btn-secondary";
+    } else {
+      row.status.textContent = "Offline";
+      row.btn.textContent = "Connect";
+      row.btn.className = "btn btn-compact btn-primary";
+    }
   }
+  renderAgentConfig();
   if (document.activeElement !== els.inputToken && settings.token) {
     els.inputToken.value = settings.token;
   }
@@ -326,7 +344,26 @@ els.btnCopyAgentConfig.addEventListener("click", async () => {
   } catch {}
 });
 
-els.inputPort.addEventListener("input", renderAgentConfig);
+for (const [hubId, row] of Object.entries(els.hubRows)) {
+  row.port.addEventListener("input", renderAgentConfig);
+  row.btn.addEventListener("click", async () => {
+    showError("");
+    const isConnected = row.btn.textContent === "Disconnect";
+    if (isConnected) {
+      await sendBg({ type: "DISCONNECT_HUB", hubId });
+      return;
+    }
+    const port = Number(row.port.value) || getHubPort(hubId);
+    const token = els.inputToken.value.trim();
+    const autoConnect = els.chkAutoconnect.checked;
+    const res = await sendBg({
+      type: "CONNECT_HUB",
+      hubId,
+      payload: { token, autoConnect, port },
+    });
+    if (!res?.ok && res?.error) showError(res.error);
+  });
+}
 
 els.btnToggleToken.addEventListener("click", () => {
   const isPwd = els.inputToken.type === "password";
@@ -346,15 +383,19 @@ els.btnCopyExtId.addEventListener("click", async () => {
 
 els.btnConnect.addEventListener("click", async () => {
   showError("");
-  const port = Number(els.inputPort.value) || 18765;
   const token = els.inputToken.value.trim();
   const autoConnect = els.chkAutoconnect.checked;
-  const res = await sendBg({ type: "CONNECT", payload: { port, token, autoConnect } });
+  const hubs = {
+    antigravity: { port: getHubPort("antigravity"), enabled: true },
+    opencode: { port: getHubPort("opencode"), enabled: true },
+    codex: { port: getHubPort("codex"), enabled: true },
+  };
+  const res = await sendBg({ type: "CONNECT_ALL", payload: { token, autoConnect, hubs } });
   if (!res?.ok && res?.error) showError(res.error);
 });
 
 els.btnDisconnect.addEventListener("click", async () => {
-  await sendBg({ type: "DISCONNECT" });
+  await sendBg({ type: "DISCONNECT_ALL" });
 });
 
 els.btnKill.addEventListener("click", async () => {
