@@ -1648,7 +1648,9 @@ test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflow
     await sendToSw({ type: "TAKEOVER_DONE" });
 
     // Restart the real loopback endpoint. A manually stopped hub must stay stopped.
-    await sendToSw({ type: "SAVE_SETTINGS", payload: { autoConnect: true } });
+    await sendToSw({ type: "SAVE_SETTINGS", payload: {
+      autoConnect: true, hubs: { antigravity: { port }, codex: { enabled: false }, opencode: { enabled: false } },
+    } });
     const reconnectStart = Date.now();
     await bridge.stop();
     bridge.port = port;

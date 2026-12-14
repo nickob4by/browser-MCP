@@ -41,7 +41,7 @@ const DEFAULT_SETTINGS = {
   port: 18765,
   hubs: DEFAULT_HUBS,
   token: "",
-  autoConnect: false,
+  autoConnect: true,
   permissionMode: "full", // "full" | "confirm" | "readonly"
   showHud: true,
   autoTabGroup: true,
@@ -234,8 +234,8 @@ async function getRuntimeState() {
   for (const hubId of Object.keys(DEFAULT_HUBS)) {
     const entry = hubSockets.get(hubId);
     const ws = entry?.ws || null;
-    const liveConnected = Boolean(ws && ws.readyState === WebSocket.OPEN);
-    const liveConnecting = Boolean(ws && ws.readyState === WebSocket.CONNECTING);
+    const liveConnected = Boolean(entry?.authenticated && ws?.readyState === WebSocket.OPEN);
+    const liveConnecting = Boolean(ws && (ws.readyState === WebSocket.CONNECTING || (ws.readyState === WebSocket.OPEN && !liveConnected)));
     const prev = prevHubs[hubId] || { connected: false, connecting: false, lastError: "", connectedAt: null };
     if (prev.connected !== liveConnected || prev.connecting !== liveConnecting) {
       changed = true;
@@ -1930,6 +1930,7 @@ function disconnectBridge(hubIdOrReason = "", maybeReason = "") {
     stopHeartbeat(hubId);
     const entry = hubSockets.get(hubId);
     if (entry?.ws) {
+      clearTimeout(entry.handshake);
       hubSockets.delete(hubId);
       try {
         entry.ws.close(1000, reason);
@@ -1960,6 +1961,20 @@ async function setHubRuntime(hubId, patch) {
   });
 }
 
+// A credential-free GET checks the existing bridge response. It is a liveness
+// hint only. The WebSocket must still complete normal pairing.
+async function bridgeAvailable(port) {
+  try {
+    const response = await fetch(`http://127.0.0.1:${port}/bridge`, {
+      credentials: "omit", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(1200),
+    });
+    if (response.status !== 404 || !response.headers.get("content-type")?.startsWith("application/json")) return false;
+    return (await response.json()).error === "WebSocket upgrade required on /bridge.";
+  } catch {
+    return false;
+  }
+}
+
 async function connectBridge(hubId = "antigravity", automatic = false) {
   if (!automatic) {
     manuallyStopped.delete(hubId);
@@ -1984,6 +1999,16 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
     return { ok: true, hubId, alreadyConnected: true };
   }
 
+  if (automatic) {
+    if (!await bridgeAvailable(port)) {
+      if (backoff.has(hubId)) scheduleReconnect(hubId);
+      return;
+    }
+    const latest = await getSettings();
+    if (!latest.autoConnect || !latest.hubs[hubId].enabled || latest.hubs[hubId].port !== port ||
+        latest.token !== settings.token || manuallyStopped.has(hubId) || hubSockets.has(hubId) ||
+        (await getRuntimeState()).killSwitchActive) return;
+  }
   disconnectBridge(hubId, "Reconnecting");
   await setHubRuntime(hubId, { connecting: true, lastError: "" });
   await updateRuntimeState({ lastError: "" });
@@ -1992,7 +2017,10 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
   const wsUrl = `ws://127.0.0.1:${port}/bridge`;
   if (manuallyStopped.has(hubId) || hubSockets.has(hubId)) return;
   const ws = new WebSocket(wsUrl);
-  const entry = { ws, heartbeatTimer: null };
+  const entry = { ws, heartbeatTimer: null, authenticated: false };
+  entry.handshake = setTimeout(() => {
+    if (hubSockets.get(hubId) === entry && !entry.authenticated) ws.close(4001, "Handshake timed out");
+  }, 5000);
   hubSockets.set(hubId, entry);
 
   const agentCtx = {
@@ -2022,6 +2050,9 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
 
     if (hubSockets.get(hubId)?.ws !== ws) return;
     if (msg.type === "auth_ok") {
+      if (entry.authenticated) return;
+      clearTimeout(entry.handshake);
+      entry.authenticated = true;
       cancelReconnect(hubId);
       await setHubRuntime(hubId, {
         connected: true,
@@ -2029,7 +2060,7 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
         lastError: "",
         connectedAt: new Date().toISOString(),
       });
-      await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+      if (hubSockets.get(hubId) !== entry) return;
       stopHeartbeat(hubId);
       entry.heartbeatTimer = setInterval(() => {
         if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
@@ -2050,7 +2081,7 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
       return;
     }
 
-    if (msg.type === "request" && msg.id != null) {
+    if (entry.authenticated && msg.type === "request" && msg.id != null) {
       const started = Date.now();
       try {
         const result = await executeTool(msg.tool, msg.args, {
@@ -2096,11 +2127,12 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
   });
 
   ws.addEventListener("close", async (ev) => {
+    clearTimeout(entry.handshake);
     if (hubSockets.get(hubId)?.ws === ws) {
       stopHeartbeat(hubId);
       hubSockets.delete(hubId);
       if (ev.code === 4003) { manuallyStopped.add(hubId); cancelReconnect(hubId); }
-      else if ((await getSettings()).autoConnect) scheduleReconnect(hubId);
+      else if ((entry.authenticated || backoff.has(hubId)) && (await getSettings()).autoConnect) scheduleReconnect(hubId);
       const cur = await getRuntimeState();
       if (hubSockets.has(hubId)) return;
       const prevErr = cur.hubs?.[hubId]?.lastError || "";
@@ -2124,6 +2156,34 @@ async function connectBridge(hubId = "antigravity", automatic = false) {
   });
 
   return { ok: true, hubId };
+}
+
+// A fresh MV3 worker can start without onStartup (e.g. extension reload).
+// Arm the alarm even if no agent is listening yet. Never probe arbitrary ports.
+let discovery;
+function discoverAgents() {
+  if (discovery) return discovery;
+  discovery = (async () => {
+    const settings = await getSettings();
+    if (!settings.autoConnect || !settings.token || settings.token.trim().length < 16) {
+      for (const id of backoff.keys()) cancelReconnect(id);
+      await chrome.alarms.clear(RECONNECT_ALARM);
+      return;
+    }
+    if ((await getRuntimeState()).killSwitchActive) return;
+    if (!await chrome.alarms.get?.(RECONNECT_ALARM)) {
+      await chrome.alarms.create(RECONNECT_ALARM, { periodInMinutes: 0.5 });
+    }
+    const ports = new Set();
+    for (const id of Object.keys(DEFAULT_HUBS)) {
+      const config = settings.hubs[id];
+      if (!config.enabled || manuallyStopped.has(id) || ports.has(config.port)) continue;
+      ports.add(config.port);
+      if (hubSockets.has(id) || backoff.has(id)) continue;
+      await connectBridge(id, true).catch(() => {});
+    }
+  })().finally(() => { discovery = null; });
+  return discovery;
 }
 
 async function connectAllHubs() {
@@ -2183,6 +2243,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   }
   const merged = await getSettings();
   await syncIdleCleanupAlarm(merged.idleCloseMinutes);
+  await discoverAgents();
   await chrome.alarms.create(AUDIT_PRUNE_ALARM, { periodInMinutes: 30 }).catch(() => {});
   await pruneStoredAuditLogs().catch(() => {});
 });
@@ -2190,11 +2251,8 @@ chrome.runtime.onInstalled.addListener(async () => {
 chrome.runtime.onStartup.addListener(async () => {
   await chrome.alarms.create(AUDIT_PRUNE_ALARM, { periodInMinutes: 30 }).catch(() => {});
   await pruneStoredAuditLogs().catch(() => {});
-  const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
-  await syncIdleCleanupAlarm(settings.idleCloseMinutes);
-  if (!state.killSwitchActive && settings.autoConnect && settings.token) {
-    await connectAllHubs().catch(() => {});
-  }
+  await syncIdleCleanupAlarm((await getSettings()).idleCloseMinutes);
+  await discoverAgents();
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
@@ -2243,15 +2301,7 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
     }
     return;
   }
-  if (alarm.name !== RECONNECT_ALARM) return;
-  const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
-  if (state.killSwitchActive || !settings.autoConnect || !settings.token) return;
-  for (const hubId of Object.keys(DEFAULT_HUBS)) {
-    const entry = hubSockets.get(hubId);
-    if (!backoff.has(hubId) && (!entry?.ws || entry.ws.readyState === WebSocket.CLOSED)) {
-      await connectBridge(hubId, true).catch(() => {});
-    }
-  }
+  if (alarm.name === RECONNECT_ALARM) await discoverAgents();
 });
 
 chrome.runtime.onConnect.addListener((port) => {
@@ -2289,6 +2339,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (message?.type === "SAVE_SETTINGS") {
         const next = await saveSettings(message.payload || {});
+        if (message.payload?.autoConnect !== undefined || message.payload?.hubs || message.payload?.token) {
+          await discoverAgents();
+        }
         if (message.payload?.idleCloseMinutes !== undefined) {
           await syncIdleCleanupAlarm(next.idleCloseMinutes);
         }
@@ -2308,19 +2361,20 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       if (message?.type === "CONNECT" || message?.type === "CONNECT_HUB") {
         const hubId = message.hubId || message.payload?.hubId || "antigravity";
-        if (message.payload) {
+        if (!Object.hasOwn(DEFAULT_HUBS, hubId)) throw Error("Unknown hub.");
+        {
           const patch = { ...message.payload };
-          if (patch.port && !patch.hubs) {
-            const cur = await getSettings();
-            patch.hubs = {
-              ...cur.hubs,
-              [hubId]: { ...cur.hubs[hubId], port: Number(patch.port) },
-            };
-          }
+          const cur = await getSettings();
+          const config = cur.hubs[hubId];
+          patch.hubs = {
+            ...cur.hubs,
+            [hubId]: { ...config, enabled: true, port: Number(patch.port || config.port) },
+          };
           await saveSettings(patch);
         }
         await updateRuntimeState({ killSwitchActive: false });
         const res = await connectBridge(hubId);
+        await discoverAgents();
         sendResponse(res);
         return;
       }
@@ -2331,6 +2385,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
         await updateRuntimeState({ killSwitchActive: false });
         const res = await connectAllHubs();
+        await discoverAgents();
         sendResponse(res);
         return;
       }
@@ -2338,7 +2393,11 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (message?.type === "DISCONNECT_HUB") {
         const hubId = message.hubId || "antigravity";
         const prevTakeover = (await getRuntimeState()).takeover;
+        if (!Object.hasOwn(DEFAULT_HUBS, hubId)) throw Error("Unknown hub.");
         disconnectBridge(hubId, "Disconnected by user");
+        const { hubs } = await getSettings();
+        hubs[hubId].enabled = false;
+        await saveSettings({ hubs });
         if (hubSockets.size === 0 && prevTakeover?.active) {
           await rejectTakeoverWaiters("Bridge disconnected by user.");
           await clearHudOnActiveTabs(prevTakeover.tabId ?? null);
@@ -2414,3 +2473,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   })();
   return true;
 });
+
+// Register all listeners before the first asynchronous discovery pass.
+void discoverAgents().catch(() => {});

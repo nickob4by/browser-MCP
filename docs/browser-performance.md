@@ -44,7 +44,7 @@ The smoke test uses a fresh Chromium profile, a temporary copy of the extension 
 
 ## Follow-up release ? verification and recovery
 
-The server now advertises 30 tools. Reload the unpacked extension and restart the server and client connection to pick up the updated tool list. In the side panel, enable Auto-reconnect if desired. A lost socket retries after 500 ms, then backs off to 15 seconds with the existing watchdog as a fallback. Explicit disconnect, disabled hubs, authentication failures and the kill switch suppress automatic retries. No user settings are changed by installation.
+The server now advertises 30 tools. Reload the unpacked extension and restart the server and client connection to pick up the updated tool list. The Connect panel saves **Automatically connect to online agents** immediately. It defaults to on for fresh installs and preserves existing preferences. A lost socket retries after 500 ms, then backs off to 15 seconds with the existing watchdog as a fallback. Explicit disconnect, disabled hubs, authentication failures and the kill switch suppress automatic retries. No user settings are changed by installation.
 
 ### Workflow tools
 
@@ -60,3 +60,12 @@ Use wait_until_stable, verify_action and snapshot_diff inside browser_run_workfl
 ### Verified locally
 
 The loopback WebSocket restart test reconnected in 544 ms with a simulated Chrome client. Explicit disconnect remained disconnected. In an unpacked Chromium fixture, one changed button out of 100 produced 184 bytes of JSON versus 3,285 bytes for compact snapshot text (94.4% less for that update). This excludes the initial baseline and tool envelopes. Generated reference lengths vary per run. Both missing-selector workflows, including stopOnError false, stopped before a sentinel click. The suite also checks expired or reused tokens, dashboard rendering, batch cleanup and read-only retry behavior.
+
+
+## Agent discovery
+
+After initial pairing, discovery checks the configured local Antigravity, OpenCode and Codex hubs when the worker starts, including extension reloads and Chrome startup. It also checks approximately every 30 seconds while Chrome is awake, even when all hubs were offline initially. Agents are identified by the configured port. A running bridge can remain online even if its chat window is closed.
+
+The availability check calls the loopback bridge without credentials or redirects. Each online agent must complete the existing WebSocket pairing handshake before it appears connected. A manually disconnected agent stays paused across reloads until Connect or Connect All Hubs is selected. Disconnect All and the kill switch turn off automatic connections.
+
+Run `python tests/agent-discovery.py` with CHROMIUM_PATH set to a full Chromium executable. The test uses a temporary browser profile and temporary loopback hubs. It exercises reload, late startup, persistent disconnect and the kill switch.

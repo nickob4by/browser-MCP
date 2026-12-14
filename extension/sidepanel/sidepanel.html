@@ -86,6 +86,12 @@
         </div>
         <p id="conn-error" class="error-text hidden" role="alert"></p>
 
+        <label class="toggle-row">
+          <span>Automatically connect to online agents</span>
+          <input id="chk-autoconnect" type="checkbox" class="toggle-switch" role="switch">
+        </label>
+        <p class="muted small">Checks configured local hubs on reload and every 30 seconds. Disconnected agents stay off until you reconnect them.</p>
+
         <details class="connection-details">
           <summary>Advanced Settings</summary>
           <div class="field">
@@ -95,10 +101,6 @@
               <button id="btn-copy-ext-id" type="button" class="btn btn-ghost">Copy</button>
             </div>
           </div>
-          <label class="toggle-row">
-            <span>Auto-reconnect on disconnect</span>
-            <input id="chk-autoconnect" type="checkbox" class="toggle-switch" role="switch">
-          </label>
         </details>
       </section>
 

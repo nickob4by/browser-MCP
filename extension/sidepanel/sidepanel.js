@@ -243,7 +243,7 @@ function renderState(payload) {
       row.btn.textContent = "Connecting";
       row.btn.className = "btn btn-compact btn-secondary";
     } else {
-      row.status.textContent = "Offline";
+      row.status.textContent = settings.hubs?.[hubId]?.enabled === false ? "Paused" : "Offline";
       row.btn.textContent = "Connect";
       row.btn.className = "btn btn-compact btn-primary";
     }
@@ -254,7 +254,7 @@ function renderState(payload) {
   }
   els.chkAutoconnect.checked = Boolean(settings.autoConnect);
 
-  const hasToken = Boolean(settings.token && settings.token.trim().length >= 16);
+  const hasToken = Boolean(settings.hasToken || settings.token?.trim().length >= 16);
   els.badgeTokenStep.textContent = rs.connected || hasToken ? "Paired" : "Step 1";
 
   els.selectMode.value = settings.permissionMode || "full";
@@ -355,6 +355,15 @@ els.btnCopyAgentConfig.addEventListener("click", async () => {
       els.btnCopyAgentConfig.textContent = "Copy Prompt";
     }, 1500);
   } catch {}
+});
+
+els.chkAutoconnect.addEventListener("change", async () => {
+  const autoConnect = els.chkAutoconnect.checked;
+  const res = await sendBg({ type: "SAVE_SETTINGS", payload: { autoConnect } });
+  if (!res?.ok) {
+    els.chkAutoconnect.checked = !autoConnect;
+    showError(res?.error || "Could not save automatic connection settings.");
+  }
 });
 
 for (const [hubId, row] of Object.entries(els.hubRows)) {
