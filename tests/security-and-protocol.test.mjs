@@ -458,7 +458,7 @@ test("Static Audit: Manifest V3 compliance, zero dependencies, valid PNG icons, 
   const html = fs.readFileSync(path.join(ROOT, "extension", "sidepanel", "sidepanel.html"), "utf8");
   assert.equal(/<script(?![^>]*\bsrc=)[^>]*>/i.test(html), false, "Found inline <script> in sidepanel.html");
   assert.equal(/\son[a-z]+\s*=/i.test(html), false, "Found inline event handler attribute in sidepanel.html");
-  assert.equal(TOOL_DEFINITIONS.length, 24, "Expected 24 structured MCP tools");
+  assert.equal(TOOL_DEFINITIONS.length, 30, "Expected 30 structured MCP tools");
   assert.equal(fs.existsSync(path.join(ROOT, "AI_SETUP.md")), true, "Missing AI_SETUP.md");
   assert.equal(fs.existsSync(path.join(ROOT, "skill", "SKILL.md")), true, "Missing skill/SKILL.md");
   assert.equal(fs.existsSync(path.join(ROOT, "docs", "README_EN.md")), true, "Missing English README");
@@ -529,7 +529,7 @@ test("Multi-Agent Hub: enforces token auth and forwards concurrent client RPCs",
     ]);
 
     assert.equal(r1.id, 10);
-    assert.equal(r1.result.tools.length, 24);
+    assert.equal(r1.result.tools.length, TOOL_DEFINITIONS.length);
     assert.equal(r2.id, 11);
     assert.deepEqual(r2.result, {});
   } finally {
@@ -745,9 +745,17 @@ test("Service Worker: skips broadcast when side panel closed, avoids redundant t
       session: {
         get: async (defaults) => ({ ...(typeof defaults === "object" ? defaults : {}), ...sessionStore }),
         set: async (patch) => { Object.assign(sessionStore, patch); },
+        remove: async (key) => { delete sessionStore[key]; },
       },
     },
     windows: {
+      create: async ({ url, type, focused }) => {
+        assert.equal(type, "normal");
+        assert.equal(focused, false);
+        const tab = { id: 11, windowId: 2, index: 0, active: true, pinned: false, status: "loading", groupId: -1, url };
+        liveTabs.set(tab.id, tab);
+        return { id: 2, tabs: [tab] };
+      },
       getLastFocused: async () => ({ id: 1, tabs: Array.from(liveTabs.values()) }),
     },
     tabs: {
@@ -821,6 +829,13 @@ test("Service Worker: skips broadcast when side panel closed, avoids redundant t
     // Give post-response appendAuditLog a tick to finish
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(tabsQueryCount, tabsQueriesBefore, "broadcastState should skip tabs.query when side panel is closed");
+
+    const opened = await bridge.callExtension("browser_open_tab", { url: "https://example.com", waitForLoad: false });
+    assert.equal(opened.windowId, 2);
+    assert.equal(opened.tabId, 11);
+    assert.equal(sessionStore["aiWindowForTab:11"], 2);
+    liveTabs.delete(11);
+    for (const fn of listeners.onRemoved) await fn(11);
 
     // Verify open_tab settles immediately (not waiting 20s) when tab is closed mid-load
     const openStart = Date.now();
@@ -1252,17 +1267,13 @@ test("Service Worker: Take Over pauses softly without disconnecting, re-injects 
     // 5. User-initiated HUD_TAKEOVER mid-session pauses next tool without killing bridge and resumes on Done
     await sendToSw({ type: "HUD_TAKEOVER" });
     assert.equal(bridge.getStatus().connected, true);
-    let resumedAt = 0;
-    const toolPromise = bridge.callExtension("browser_wait_for", { tabId: 10, selector: "#app", timeoutMs: 2000 }).then((r) => {
-      resumedAt = Date.now();
-      return r;
-    });
     const pauseStart = Date.now();
-    await new Promise((r) => setTimeout(r, 70));
+    const waitArgs = { tabId: 10, selector: "#app", timeoutMs: 2000 };
+    const paused = await bridge.callExtension("browser_wait_for", waitArgs);
+    assert.equal(paused.paused, true);
+    assert.ok(Date.now() - pauseStart < 500, "Ordinary tools should immediately report an active takeover");
     await sendToSw({ type: "TAKEOVER_DONE" });
-    const waitAfterDone = await toolPromise;
-    assert.equal(waitAfterDone.ok, true);
-    assert.ok(resumedAt - pauseStart >= 60, "Tool should wait until Take Over Done before executing");
+    assert.equal((await bridge.callExtension("browser_wait_for", waitArgs)).ok, true);
 
     // 6. KILL_SWITCH during active browser_request_takeover rejects cleanly and clears takeover
     const killWaitPromise = assert.rejects(
@@ -1536,6 +1547,7 @@ test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflow
       await new Promise((r) => prevSetTimeout(r, 15));
     }
 
+    await exerciseBrowserActions(bridge, liveTabs);
     // 5. browser_run_workflow mid-workflow Take Over resumes on Done (step 1 -> Take Over -> Done -> step 2)
     slowWaitOnce = true;
     const wfResumePromise = bridge.callExtension("browser_run_workflow", {
@@ -1549,11 +1561,37 @@ test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflow
     await sendToSw({ type: "HUD_TAKEOVER" }, { tab: liveTabs.get(10) });
     await new Promise((r) => prevSetTimeout(r, 50));
     await sendToSw({ type: "TAKEOVER_DONE" });
-    const wfResumed = await wfResumePromise;
+    const interrupted = await wfResumePromise;
+    assert.equal(interrupted.paused, true);
+    assert.equal(interrupted.completedSteps, 1);
+    assert.equal(interrupted.failedStep, 2);
+    assert.deepEqual(interrupted.remainingActions, ["wait_for"]);
+    const resumeArgs = { resumeToken: interrupted.resumeToken };
+    const wfResumed = await bridge.callExtension("browser_resume_workflow", resumeArgs);
+    await assert.rejects(bridge.callExtension("browser_resume_workflow", resumeArgs), /expired resume token/);
     assert.equal(wfResumed.ok, true);
-    assert.equal(wfResumed.completedSteps, 2);
+    assert.equal(wfResumed.completedSteps, 1);
+    assert.ok(wfResumed.steps[0].durationMs >= 0);
 
-    // 6. browser_run_workflow & single-tool paused: true expiry when user holds past inline wait
+    // A request that runs out of budget must not dispatch the next action.
+    let lateClicks = 0;
+    const originalScript = chrome.scripting.executeScript;
+    chrome.scripting.executeScript = async input => {
+      if (input.func.name === "injectedClick") lateClicks++;
+      if (input.func.name === "injectedWaitForSlice") await new Promise(resolve => prevSetTimeout(resolve, 340));
+      return originalScript(input);
+    };
+    const expired = await bridge.callExtension("browser_run_workflow", {
+      tabId: 10, steps: [{ action: "wait_for", params: { selector: "#late" } },
+        { action: "click", params: { selector: "#sentinel" } }],
+    }, { timeoutMs: 300 });
+    assert.equal(expired.ok, false);
+    assert.equal(expired.completedSteps, 0);
+    await new Promise(resolve => prevSetTimeout(resolve, 150));
+    assert.equal(lateClicks, 0);
+    chrome.scripting.executeScript = originalScript;
+
+    // 6. A takeover leaves remaining actions pending until an explicit retry.
     compressLongTimers = true;
     slowWaitOnce = true;
     const wfPausedPromise = bridge.callExtension(
@@ -1608,6 +1646,21 @@ test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflow
       "maybeShowHud must not overwrite active Take Over HUD with active mode"
     );
     await sendToSw({ type: "TAKEOVER_DONE" });
+
+    // Restart the real loopback endpoint. A manually stopped hub must stay stopped.
+    await sendToSw({ type: "SAVE_SETTINGS", payload: { autoConnect: true } });
+    const reconnectStart = Date.now();
+    await bridge.stop();
+    bridge.port = port;
+    await bridge.start();
+    while (!bridge.getStatus().connected && Date.now() - reconnectStart < 4500) {
+      await new Promise(resolve => prevSetTimeout(resolve, 25));
+    }
+    assert.equal(bridge.getStatus().connected, true, "automatic reconnect");
+    console.log("Loopback reconnect ms", Date.now() - reconnectStart);
+    await sendToSw({ type: "DISCONNECT_HUB", hubId: "antigravity" });
+    await new Promise(resolve => prevSetTimeout(resolve, 650));
+    assert.equal(bridge.getStatus().connected, false, "manual disconnect");
   } finally {
     compressLongTimers = false;
     globalThis.setTimeout = prevSetTimeout;
@@ -1618,4 +1671,128 @@ test("Service Worker: Take Over preserves focus/tabId on re-wait, gates workflow
     else globalThis.chrome = prevChrome;
     await bridge.stop();
   }
+});
+
+
+test("Readiness, chat and iframe inputs validate recursively", () => {
+  assert.throws(() => validateToolCall("browser_batch_read", { urls: ["https://example.org"], readyTimeoutMs: -1 }));
+  assert.throws(() => validateToolCall("browser_run_workflow", { steps: [
+    { action: "read_page", params: { selector: "article", conversation: {} } },
+  ] }), /Conversation/);
+  assert.throws(() => validateToolCall("browser_set_files", { ref: "e1", frameSelector: "iframe" }), /frameSelector/);
+  const conversation = { header: "h2", recipient: "Example", outgoing: ".sent" };
+  assert.deepEqual(validateToolCall("browser_read_page", { selector: "article", conversation }).conversation, conversation);
+});
+
+async function exerciseBrowserActions(bridge, liveTabs) {
+  const api = globalThis.chrome;
+  const original = api.scripting.executeScript;
+  const capture = () => bridge.callExtension("browser_screenshot", { tabId: 10 });
+  await api.tabs.update(5, { active: true });
+  api.permissions = { contains: async () => false };
+  await assert.rejects(capture, /capture grant/);
+  assert.equal(liveTabs.get(5).active, true);
+  api.permissions.contains = async () => true;
+  api.tabs.captureVisibleTab = async () => "data:image/png;base64,YQ==";
+  assert.equal((await capture()).dataBase64, "YQ==");
+  assert.equal(liveTabs.get(5).active, true);
+  api.tabs.captureVisibleTab = async () => {
+    await api.tabs.update(5, { active: true });
+    return "data:image/png;base64,YQ==";
+  };
+  await assert.rejects(capture, /target changed/);
+  assert.equal(liveTabs.get(5).active, true);
+
+  const frameDoc = { nodeId: 3, documentURL: liveTabs.get(10).url + "/upload" };
+  let fileNodes = [4, 5];
+  let detached = 0;
+  const assigned = [];
+  api.debugger = {
+    attach: async () => {},
+    detach: async () => { detached++; },
+    sendCommand: async (_, method, params) => {
+      if (method === "DOM.enable") return {};
+      if (method === "DOM.getDocument") return { root: { nodeId: 1, children: [
+        { nodeId: 2, nodeName: "IFRAME", contentDocument: frameDoc },
+      ] } };
+      if (method === "DOM.querySelectorAll") return { nodeIds: params.nodeId === 1 ? [2] : fileNodes };
+      if (method === "DOM.describeNode") return { node: { nodeName: "INPUT", attributes: ["type", "file"] } };
+      if (method === "DOM.setFileInputFiles") return assigned.push(params.nodeId);
+      throw Error(method);
+    },
+  };
+  const upload = () => bridge.callExtension("browser_set_files", {
+    tabId: 10, frameSelector: "#picker", selector: "input", files: ["/fixture.png"],
+  });
+  await assert.rejects(upload, /Ambiguous/);
+  fileNodes = [4];
+  assert.equal((await upload()).ok, true);
+  frameDoc.documentURL = "https://different.example.org/upload";
+  await assert.rejects(upload, /cross-origin/);
+  assert.deepEqual(assigned, [4]);
+  assert.equal(detached, 3);
+
+  const calls = [];
+  api.tabs.create = async ({ url }) => {
+    const tab = { ...liveTabs.get(10), id: 11, url, active: false };
+    liveTabs.set(11, tab);
+    return tab;
+  };
+  api.tabs.remove = async id => liveTabs.delete(id);
+  api.scripting.executeScript = async input => {
+    calls.push(input.func.name);
+    if (input.func.name === "injectedReadPage") return [{ result: { text: "done" } }];
+    return original(input);
+  };
+  const batch = await bridge.callExtension("browser_batch_read", {
+    urls: ["https://agent.example.com/list"], readySelector: ".ready",
+  });
+  assert.equal(batch.pages[0].text, "done", JSON.stringify(batch));
+  assert.ok(batch.pages[0].timingMs.readiness >= 0);
+  assert.deepEqual(calls.filter(x => x !== "injectedShowHud"), ["injectedWaitForSlice", "injectedReadPage"]);
+  assert.equal(liveTabs.has(11), false);
+  const sent = [];
+  api.scripting.executeScript = async input => {
+    if (input.func.name === "injectedReadPage") return [{ result: null }];
+    if (input.func.name === "injectedClick") sent.push("clicked");
+    return original(input);
+  };
+  const broken = await bridge.callExtension("browser_run_workflow", {
+    tabId: 10, steps: [{ action: "read_page", params: { selector: ".missing" } },
+      { action: "click", params: { selector: "#send" } }],
+  });
+  assert.equal(broken.ok, false);
+  assert.equal(broken.failedStep, 1);
+  assert.deepEqual(sent, []);
+  let tries = 0;
+  api.scripting.executeScript = async input => {
+    if (input.func.name === "injectedReadPage" && !tries++) throw Error("Frame was removed");
+    if (input.func.name === "injectedClick") {
+      sent.push("attempt");
+      throw Error("Frame was removed");
+    }
+    return original(input);
+  };
+  await bridge.callExtension("browser_read_page", { tabId: 10 });
+  assert.equal(tries, 2);
+  await assert.rejects(bridge.callExtension("browser_click", { tabId: 10, selector: "#send" }), /removed/);
+  assert.deepEqual(sent, ["attempt"]);
+  const metrics = await bridge.callExtension("browser_performance_stats", {});
+  assert.ok(metrics.calls && metrics.failures && metrics.outputBytes);
+  assert.ok(!JSON.stringify(metrics).includes("#send"));
+  api.scripting.executeScript = original;
+  await api.tabs.update(10, { active: true });
+}
+
+
+test("New tools enforce read limits and valid workflow verification", () => {
+  const extraction = { urls: ["https://example.com"], selector: "li", fields: { label: ":scope" } };
+  assert.throws(() => validateToolCall("browser_batch_extract", { ...extraction, urls: ["file:///example"] }));
+  assert.throws(() => validateToolCall("browser_batch_extract", { ...extraction, maxRows: 51 }));
+  assert.throws(() => validateToolCall("browser_batch_extract", { ...extraction, fields: {} }));
+  assert.throws(() => validateToolCall("browser_verify_action", { selector: "#x", checked: "yes" }));
+  assert.throws(() => validateToolCall("browser_wait_until_stable", { selector: "#x", quietMs: 400, timeoutMs: 300 }));
+  assert.throws(() => validateToolCall("browser_resume_workflow", { resumeToken: "a", steps: [] }));
+  const steps = [{ action: "verify_action", params: { selector: "#done", text: "Success" } }];
+  assert.deepEqual(validateToolCall("browser_run_workflow", { steps }).steps, steps);
 });

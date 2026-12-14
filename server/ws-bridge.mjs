@@ -478,6 +478,7 @@ export class ExtensionBridge {
       this.pending.set(id, { resolve, reject, timer });
       const sent = this.activeClient.sendJson({
         type: "request",
+        deadlineAt: Date.now() + timeoutMs - Math.min(1000, Math.floor(timeoutMs / 5)),
         id,
         tool,
         args,

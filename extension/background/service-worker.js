@@ -13,6 +13,7 @@
  * - Reconciles live WebSocket state across MV3 worker restarts + chrome.runtime.onStartup auto-reconnect.
  */
 import {
+  injectedObserve, injectedExtract,
   injectedCheckWaitCondition,
   injectedClearHud,
   injectedClick,
@@ -27,6 +28,8 @@ import {
   injectedType,
   injectedWaitForSlice,
 } from "./dom-actions.js";
+
+import { measure, stats, checkpoint, consume, forgetPending } from "./workflow-state.js";
 
 const DEFAULT_HUBS = {
   antigravity: { label: "Antigravity", port: 18765, groupTitle: "antigravity", groupColor: "purple", enabled: true },
@@ -63,6 +66,11 @@ const READ_ONLY_TOOLS = new Set([
   "browser_snapshot",
   "browser_read_page",
   "browser_batch_read",
+  "browser_batch_extract",
+  "browser_verify_action",
+  "browser_snapshot_diff",
+  "browser_wait_until_stable",
+  "browser_performance_stats",
   "browser_hover",
   "browser_scroll",
   "browser_wait_for",
@@ -431,6 +439,12 @@ async function getAiTabStats() {
   };
 }
 
+async function ownsWindow(tab) {
+  const key = `aiWindowForTab:${tab.id}`;
+  const saved = await chrome.storage.session.get({ [key]: null });
+  return saved[key] === tab.windowId;
+}
+
 async function safeRemoveTabs(tabIds) {
   const uniqueIds = Array.from(new Set(tabIds.filter((id) => Number.isInteger(id) && id > 0)));
   if (uniqueIds.length === 0) return [];
@@ -451,6 +465,9 @@ async function safeRemoveTabs(tabIds) {
   }
   for (const [wId, closeCount] of byWindowClose.entries()) {
     if (closeCount >= (byWindowTotal.get(wId) || 0)) {
+      // Closing the last managed tab should also close its dedicated window.
+      const windowTabs = allTabs.filter((tab) => tab.windowId === wId);
+      if (windowTabs.length === 1 && await ownsWindow(windowTabs[0])) continue;
       await chrome.tabs.create({ windowId: wId, active: false }).catch(() => {});
     }
   }
@@ -519,7 +536,7 @@ async function broadcastState(prefetched = null) {
       type: "STATE_UPDATE",
       settings: publicSettingsView(settings),
       runtimeState: { ...runtimeState, aiTabCount: aiTabStats.closeableCount, managedAiTabCount: aiTabStats.managedCount },
-      auditLogs: auditLogs.slice(0, 60),
+      performance: stats(), auditLogs: auditLogs.slice(0, 60),
       extensionId: chrome.runtime.id,
     });
   } catch {
@@ -619,6 +636,9 @@ function assertUrlPermitted(rawUrl, settings) {
 function redactArgsForAudit(tool, args, executionResult = null) {
   if (!args || typeof args !== "object") return {};
   const clone = { ...args };
+  if (tool === "browser_resume_workflow") return { resumed: true };
+  if (tool === "browser_verify_action") return { tabId: args.tabId, verification: true };
+  if (clone.conversation) clone.conversation = { verification: true };
   if (tool === "browser_type") {
     const sel = String(clone.selector || "").toLowerCase();
     const isSensitiveByName =
@@ -774,6 +794,23 @@ async function requestHumanApproval({ tool, summary, tabUrl }) {
   });
 }
 
+// Only observations may retry a transient content-script transport failure.
+async function readWithRetry(tab, func, options, settings, check) {
+  for (let attempt = 0; ; attempt++) {
+    check();
+    try {
+      return await runInTab(tab.id, func, [options]);
+    } catch (error) {
+      if (attempt >= 2 || !/frame .*removed|frame .*not found|context .*invalidated|document .*unloaded|receiving end does not exist/i.test(error.message)) throw error;
+      await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)));
+      const current = await chrome.tabs.get(tab.id);
+      const state = await getRuntimeState();
+      if (state.takeover?.active || state.killSwitchActive || current.pendingUrl || current.url !== tab.url) throw error;
+      assertTabAccessible(current, settings);
+    }
+  }
+}
+
 async function runInTab(tabId, func, args = []) {
   const results = await chrome.scripting.executeScript({
     target: { tabId },
@@ -784,15 +821,19 @@ async function runInTab(tabId, func, args = []) {
   if (!first) {
     throw new Error("Script execution returned no result.");
   }
+  if (first.error) throw new Error(first.error.message || "Page script failed.");
+  if (first.result == null && func !== injectedShowHud && func !== injectedClearHud) {
+    throw new Error(`${func.name} returned no result. Verify the target before retrying.`);
+  }
+  if (first.result?.ok === false) throw new Error(first.result.error || "Page action failed.");
   return first.result;
 }
 
 // Set files on an <input type="file"> via CDP DOM.setFileInputFiles.
 // Synthetic DOM events cannot open the native picker or assign files from disk,
 // so this temporarily attaches chrome.debugger (requires the "debugger"
-// permission) and detaches again when done. Shadow-DOM inputs are unreachable
-// via CDP DOM queries and will report "No element matches".
-async function setFilesViaDebugProtocol(tab, args) {
+// permission) and detaches again when done.
+async function setFilesViaDebugProtocol(tab, args, check, settings) {
   const files = Array.isArray(args.files) ? args.files : [];
   if (!files.length) {
     throw new Error("browser_set_files requires at least one file path.");
@@ -822,18 +863,53 @@ async function setFilesViaDebugProtocol(tab, args) {
   try {
     const send = (method, params = {}) => chrome.debugger.sendCommand(target, method, params);
     await send("DOM.enable");
-    const doc = await send("DOM.getDocument", { depth: -1 });
-    const rootNodeId = doc?.root?.nodeId;
+    const doc = await send("DOM.getDocument", { depth: -1, pierce: true });
+    let root = doc?.root;
+    if (args.frameSelector) {
+      const frames = await send("DOM.querySelectorAll", { nodeId: root.nodeId, selector: args.frameSelector });
+      if (frames.nodeIds.length !== 1) throw new Error("Select exactly one upload iframe.");
+      const queue = [root];
+      let frame;
+      while (queue.length) {
+        const node = queue.pop();
+        if (node.nodeId === frames.nodeIds[0]) { frame = node; break; }
+        for (const child of node.children || []) queue.push(child);
+      }
+      root = frame?.contentDocument;
+      if (frame?.nodeName !== "IFRAME" || !root?.nodeId || !root.documentURL ||
+          new URL(root.documentURL).origin !== new URL(tab.url).origin) {
+        throw new Error("Isolated or cross-origin upload picker. Use browser_request_takeover.");
+      }
+      assertUrlPermitted(root.documentURL, settings);
+    }
+    const rootNodeId = root?.nodeId;
     if (!rootNodeId) {
       throw new Error("DOM.getDocument returned no root node.");
     }
     const found = await send("DOM.querySelectorAll", { nodeId: rootNodeId, selector });
     const nodeIds = found?.nodeIds || [];
-    if (!nodeIds.length) {
-      throw new Error(
-        `No element matches selector "${selector}". Note: elements inside shadow DOM are not reachable via CDP DOM queries.`,
-      );
+    // Match snapshot order, visiting open roots without entering child frames.
+    if (args.index == null || index >= nodeIds.length) {
+      const roots = [root];
+      const selectedDocument = root;
+      for (const root of roots) {
+        if (root !== selectedDocument) {
+          const matches = await send("DOM.querySelectorAll", { nodeId: root.nodeId, selector });
+          nodeIds.push(...matches.nodeIds);
+          if (args.index != null && index < nodeIds.length) break;
+        }
+        const stack = [root];
+        while (stack.length) {
+          const node = stack.pop();
+          for (const shadow of node.shadowRoots || []) {
+            if (shadow.shadowRootType === "open") roots.push(shadow);
+          }
+          for (let i = (node.children?.length || 0) - 1; i >= 0; i--) stack.push(node.children[i]);
+        }
+      }
     }
+    if (!nodeIds.length) throw new Error("No matching file input. For embedded pickers use frameSelector or browser_request_takeover.");
+    if (nodeIds.length > 1 && args.index == null) throw new Error("Ambiguous upload. Specify a unique selector or index.");
     if (index >= nodeIds.length) {
       throw new Error(
         `index ${index} is out of range: selector "${selector}" matched ${nodeIds.length} element(s).`,
@@ -852,6 +928,15 @@ async function setFilesViaDebugProtocol(tab, args) {
         `Target element is not an <input type="file"> (got ${node?.nodeName || "?"} type="${typeAttr || "none"}").`,
       );
     }
+    const names = new Set(attrs.filter((_, i) => i % 2 === 0));
+    if (names.has("disabled")) throw new Error("The file input is disabled.");
+    if (files.length > 1 && !names.has("multiple")) throw new Error("This input accepts only one file.");
+    const latest = await chrome.tabs.get(tab.id);
+    const current = await getRuntimeState();
+    if (current.killSwitchActive || current.takeover?.active) throw new Error("Upload interrupted before assignment.");
+    assertTabAccessible(latest, settings);
+    if (latest.pendingUrl || latest.url !== tab.url) throw new Error("Page changed before upload.");
+    check();
     await send("DOM.setFileInputFiles", { files, nodeId });
     return {
       ok: true,
@@ -885,7 +970,7 @@ async function ensureAntigravityTabGroup(tab, settings, agentCtx = null) {
   if (!chrome.tabs?.group) return null;
   const groupTitle = agentCtx?.groupTitle || ANTIGRAVITY_GROUP_TITLE;
   const groupColor = agentCtx?.groupColor || "purple";
-  const collapsed = Boolean(settings.backgroundTabs);
+  const collapsed = Boolean(settings.backgroundTabs) && !(tab.active && await ownsWindow(tab));
   try {
     let targetGroup = null;
     if (tab.groupId > 0 && chrome.tabGroups?.get) {
@@ -1087,30 +1172,35 @@ async function waitForTakeoverRelease(timeoutMs) {
   });
 }
 
-async function waitIfTakeoverActive(inlineWaitMs = 20_000) {
-  const cur = await getRuntimeState();
-  if (!cur.takeover?.active) {
-    return { paused: false };
+// The bridge and extension share the local wall clock. Never replay a timed-out write.
+function checkBudget(deadlineAt, connected) {
+  if (!connected() || Date.now() >= deadlineAt) {
+    throw new Error("Request expired or disconnected. Verify any in-flight action before retrying.");
   }
-  if (inlineWaitMs <= 0) {
-    return { paused: true, takeover: cur.takeover };
+}
+
+async function boundedStep(run, deadlineAt) {
+  let timer;
+  try {
+    return await Promise.race([
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Workflow deadline reached. Verify the last action.")),
+          Math.max(0, deadlineAt - Date.now()));
+      }),
+      run(),
+    ]);
+  } finally {
+    clearTimeout(timer);
   }
-  const waitRes = await waitForTakeoverRelease(inlineWaitMs);
-  if (waitRes.done) {
-    return { paused: false };
-  }
-  const after = await getRuntimeState();
-  if (!after.takeover?.active) {
-    return { paused: false };
-  }
-  return { paused: true, takeover: after.takeover };
 }
 
 async function executeTool(
   tool,
   args = {},
-  { skipApproval = false, agentCtx = null, preloadedSettings = null, skipTouch = false, ensureGroupOnce = true, skipTakeoverWait = false } = {}
+  { skipApproval = false, agentCtx = null, preloadedSettings = null, skipTouch = false, ensureGroupOnce = true, deadlineAt = Infinity, connected = () => true } = {}
 ) {
+  const check = () => checkBudget(deadlineAt, connected);
+  check();
   const [settings, state] = await Promise.all([
     preloadedSettings ? Promise.resolve(preloadedSettings) : getSettings(),
     getRuntimeState(),
@@ -1120,6 +1210,13 @@ async function executeTool(
     throw new Error("Kill Switch is active. Disable Kill Switch in Antigravity-Chrome Side Panel to resume.");
   }
 
+  const hub = agentCtx?.hubId || "local";
+  if (tool === "browser_performance_stats") return { ok: true, ...stats(hub) };
+  if (tool === "browser_resume_workflow") {
+    if (state.takeover?.active) return { ok: false, paused: true, takeoverActive: true, reason: "Wait for Done." };
+    const remaining = await consume(hub, args.resumeToken);
+    return executeTool("browser_run_workflow", remaining, { agentCtx, deadlineAt, connected });
+  }
   const isReadOnly =
     tool === "browser_run_workflow"
       ? Array.isArray(args.steps) && args.steps.every((s) => READ_ONLY_TOOLS.has(`browser_${s.action}`))
@@ -1230,18 +1327,21 @@ async function executeTool(
     };
   }
 
-  if (!skipTakeoverWait && tool !== "browser_run_workflow") {
-    const pauseCheck = await waitIfTakeoverActive(20_000);
-    if (pauseCheck.paused) {
-      return {
-        ok: false,
-        paused: true,
-        takeoverActive: true,
-        tool,
-        reason: pauseCheck.takeover?.reason || "User took over the browser",
-        nextAction: "User took over the browser. Call browser_request_takeover to wait until the user clicks Done, then retry.",
-      };
+  const pausedResult = takeover => ({
+    ok: false, paused: true, takeoverActive: true, tool, reason: takeover.reason,
+    tabId: args.tabId ?? takeover.tabId,
+    ...(tool === "browser_run_workflow" ? {
+      completedSteps: 0, failedStep: 1, totalSteps: args.steps.length, steps: [],
+    } : {}),
+    nextAction: "Wait with browser_request_takeover until Done, then retry.",
+  });
+  if (state.takeover?.active) {
+    const paused = pausedResult(state.takeover);
+    if (tool === "browser_run_workflow" && args.tabId) {
+      const original = await resolveTargetTab(args.tabId, agentCtx);
+      Object.assign(paused, checkpoint(hub, original, args, 0));
     }
+    return paused;
   }
 
   // Enforce human approval in "confirm" mode for all state-changing actions
@@ -1258,9 +1358,14 @@ async function executeTool(
       summary: workflowHint,
       tabUrl: args.url || previewTab?.url || "",
     });
+    const afterApproval = await getRuntimeState();
+    if (afterApproval.killSwitchActive) throw new Error("Kill Switch is active.");
+    if (afterApproval.takeover?.active) return pausedResult(afterApproval.takeover);
   }
 
+  check();
   if (tool === "browser_run_workflow") {
+    deadlineAt = Math.min(deadlineAt, Date.now() + 50_000);
     const steps = Array.isArray(args.steps) ? args.steps : [];
     const stopOnError = args.stopOnError !== false;
     const compactOutput = args.compactOutput !== false;
@@ -1274,24 +1379,29 @@ async function executeTool(
 
     let verifiedGroupTabId = null;
     const workflowStartedAt = Date.now();
+    const saveRemaining = async index => {
+      if (summaries.some(s => !s.ok)) return {};
+      const target = await chrome.tabs.get(currentTabId).catch(() => null);
+      return checkpoint(hub, target, args, index);
+    };
 
     for (let i = 0; i < steps.length; i += 1) {
       const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
       if (liveState?.killSwitchActive) {
         throw new Error(`Workflow aborted at step #${i + 1} because Kill Switch / Esc stop was triggered.`);
       }
-      const remainingBudget = Math.max(0, 50_000 - (Date.now() - workflowStartedAt));
-      const pauseCheck = await waitIfTakeoverActive(Math.min(35_000, remainingBudget));
-      if (pauseCheck.paused) {
+      const stepStarted = Date.now();
+      if (liveState?.takeover?.active) {
         return {
           ok: false,
           paused: true,
           takeoverActive: true,
           tabId: currentTabId,
-          completedSteps: i,
+          completedSteps: summaries.filter(s => s.ok).length,
           totalSteps: steps.length,
           failedStep: i + 1,
-          reason: pauseCheck.takeover?.reason || "User took over the browser",
+          ...await saveRemaining(i),
+          reason: liveState.takeover.reason || "User took over the browser",
           nextAction: "User took over the browser. Call browser_request_takeover to wait until the user clicks Done, then resume.",
           steps: summaries,
           ...lastMeta,
@@ -1302,14 +1412,18 @@ async function executeTool(
       const subArgs = { ...(step.params || {}), tabId: step.params?.tabId || currentTabId };
 
       try {
-        const res = await executeTool(subTool, subArgs, {
+        check();
+        const res = await boundedStep(() => executeTool(subTool, subArgs, {
           skipApproval: true,
           agentCtx,
           preloadedSettings: settings,
           skipTouch: true,
-          skipTakeoverWait: true,
+          deadlineAt, connected,
           ensureGroupOnce: subArgs.tabId !== verifiedGroupTabId || step.action === "open_tab" || step.action === "navigate",
-        });
+        }), deadlineAt);
+        if (res?.paused) return { ...res, ...await saveRemaining(i), tabId: currentTabId, completedSteps: summaries.filter(s => s.ok).length,
+          failedStep: i + 1, totalSteps: steps.length, steps: summaries };
+        if (res?.ok !== true) throw new Error(res?.error || "Unconfirmed step result.");
         if (res?.tabId) {
           currentTabId = res.tabId;
           verifiedGroupTabId = res.tabId;
@@ -1317,7 +1431,7 @@ async function executeTool(
         if (res?.url) lastMeta.url = res.url;
         if (res?.title) lastMeta.title = res.title;
 
-        const isPayloadStep = step.action === "snapshot" || step.action === "read_page";
+        const isPayloadStep = ["snapshot", "snapshot_diff", "read_page"].includes(step.action);
         if (isPayloadStep) {
           lastContentResult = res;
         }
@@ -1325,16 +1439,21 @@ async function executeTool(
           step: i + 1,
           action: step.action,
           ok: true,
+          durationMs: Date.now() - stepStarted,
           ...(compactOutput ? {} : { result: res }),
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        summaries.push({ step: i + 1, action: step.action, ok: false, error: msg });
-        if (stopOnError) {
+        summaries.push({ step: i + 1, action: step.action, ok: false, durationMs: Date.now() - stepStarted, error: msg });
+        // A failed prerequisite may only be followed by independent observations.
+        const writesRemain = steps.slice(i + 1).some(next =>
+          !READ_ONLY_TOOLS.has("browser_" + next.action) || ["hover", "scroll"].includes(next.action));
+        if (stopOnError || writesRemain || ["verify_action", "wait_until_stable"].includes(step.action) ||
+            !connected() || Date.now() >= deadlineAt) {
           return {
             ok: false,
             tabId: currentTabId,
-            completedSteps: i,
+            completedSteps: summaries.filter(s => s.ok).length,
             totalSteps: steps.length,
             failedStep: i + 1,
             error: msg,
@@ -1346,9 +1465,9 @@ async function executeTool(
     }
 
     let closedTabOnDone = false;
-    if (args.closeTabOnDone === true && currentTabId) {
+    if (args.closeTabOnDone === true && summaries.every(s => s.ok) && currentTabId && connected() && Date.now() < deadlineAt) {
       const { managedIds } = await reconcileManagedTabs();
-      if (managedIds.includes(currentTabId)) {
+      if (managedIds.includes(currentTabId) && connected() && Date.now() < deadlineAt) {
         const removed = await safeRemoveTabs([currentTabId]);
         closedTabOnDone = removed.includes(currentTabId);
         await broadcastState();
@@ -1361,13 +1480,14 @@ async function executeTool(
       ...(closedTabOnDone ? { closedTabOnDone: true } : {}),
       completedSteps: summaries.filter((s) => s.ok).length,
       totalSteps: steps.length,
+      durationMs: Date.now() - workflowStartedAt,
       ...lastMeta,
       steps: summaries,
       ...(lastContentResult ? { finalOutput: lastContentResult.compactText || lastContentResult } : {}),
     };
   }
 
-  if (tool === "browser_batch_read") {
+  if (tool === "browser_batch_read" || tool === "browser_batch_extract") {
     const urls = Array.isArray(args.urls) ? args.urls : [];
     for (const u of urls) {
       assertUrlPermitted(u, settings);
@@ -1376,7 +1496,7 @@ async function executeTool(
     const concurrency = Math.min(Math.max(Math.floor(Number(args.concurrency) || 2), 1), 3);
     const selector = args.selector || "";
     const results = new Array(urls.length);
-    const batchDeadline = Date.now() + 50_000;
+    const batchDeadline = Math.min(deadlineAt, Date.now() + 50_000);
     let cursor = 0;
 
     const worker = async () => {
@@ -1385,15 +1505,20 @@ async function executeTool(
         cursor += 1;
         const targetUrl = urls[idx];
         const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
+        if (liveState?.takeover?.active || !connected()) {
+          results[idx] = { url: targetUrl, ok: false, paused: true, error: "Batch interrupted." };
+          continue;
+        }
         if (liveState?.killSwitchActive) {
           results[idx] = { url: targetUrl, ok: false, error: "Aborted by Kill Switch." };
-          return;
+          continue;
         }
         const remainingMs = batchDeadline - Date.now();
         if (remainingMs < 1500) {
           results[idx] = { ok: false, url: targetUrl, error: "Batch read time budget exhausted." };
           continue;
         }
+        const started = Date.now();
         let createdTab = null;
         try {
           createdTab = await chrome.tabs.create({ url: targetUrl, active: false });
@@ -1407,21 +1532,45 @@ async function executeTool(
             throw new Error("Tab closed before loading completed.");
           }
           assertTabAccessible(loaded, settings);
-          const extracted = await runInTab(createdTab.id, injectedReadPage, [
-            { selector, maxChars, offset: 0 },
-          ]);
+          const loadedAt = Date.now();
+          const readySelector = args.readySelector || (tool === "browser_batch_extract" ? selector : "");
+          if (readySelector) {
+            const until = Math.min(batchDeadline, loadedAt + (args.readyTimeoutMs ?? 5000));
+            let ready = false;
+            while (Date.now() < until) {
+              check();
+              const live = await getRuntimeState();
+              if (live.killSwitchActive || live.takeover?.active) throw new Error("Read interrupted.");
+              assertTabAccessible(await chrome.tabs.get(createdTab.id), settings);
+              const match = await runInTab(createdTab.id, injectedWaitForSlice, [{
+                selector: readySelector, sliceMs: Math.min(1000, until - Date.now()),
+              }]);
+              if (match?.matched) { ready = true; break; }
+            }
+            if (!ready) throw new Error("Batch readiness selector timed out.");
+          } else if (loaded.status !== "complete") throw new Error("Batch navigation timed out.");
+          checkBudget(batchDeadline, connected);
+          const beforeRead = await getRuntimeState();
+          if (beforeRead.killSwitchActive || beforeRead.takeover?.active) throw new Error("Read interrupted.");
+          assertTabAccessible(await chrome.tabs.get(createdTab.id), settings);
+          const readyAt = Date.now();
+          const extracted = tool === "browser_batch_extract"
+            ? await readWithRetry(loaded, injectedExtract, { selector, fields: args.fields, maxRows: args.maxRows ?? 20 }, settings, () => checkBudget(batchDeadline, connected))
+            : await readWithRetry(loaded, injectedReadPage, { selector, maxChars, offset: 0, reportErrors: true }, settings, () => checkBudget(batchDeadline, connected));
           results[idx] = {
             ok: true,
+            timingMs: { navigation: loadedAt - started, readiness: readyAt - loadedAt, extraction: Date.now() - readyAt },
             url: extracted.url || targetUrl,
             title: extracted.title || "",
             returnedChars: extracted.returnedChars,
             truncated: extracted.truncated,
-            text: extracted.text,
+            ...(extracted.rows ? { rows: extracted.rows } : { text: extracted.text }),
           };
         } catch (err) {
           results[idx] = {
             ok: false,
             url: targetUrl,
+            ...((await getRuntimeState()).takeover?.active ? { paused: true } : {}),
             error: err instanceof Error ? err.message : String(err),
           };
         } finally {
@@ -1434,7 +1583,8 @@ async function executeTool(
 
     await Promise.all(Array.from({ length: Math.min(concurrency, urls.length) }, () => worker()));
     return {
-      ok: true,
+      ok: results.every(page => page.ok),
+      ...(results.some(page => page.paused) ? { paused: true } : {}),
       count: results.length,
       pages: results,
     };
@@ -1445,16 +1595,23 @@ async function executeTool(
 
     const evictedTabIds = await enforceAiTabCapBeforeOpen(settings);
     const shouldActivate = settings.backgroundTabs ? false : args.active !== false;
-    const created = await chrome.tabs.create({
+    check();
+    const newWindow = await chrome.windows.create({
       url: args.url,
-      active: shouldActivate,
+      type: "normal",
+      focused: shouldActivate,
     });
+    if (!Number.isInteger(newWindow?.id)) throw new Error("Chrome did not return a window ID.");
+    const created = newWindow.tabs?.[0] ?? (await chrome.tabs.query({ windowId: newWindow.id }))[0];
+    if (!created?.id) throw new Error("Window was closed before its tab was available.");
+    await chrome.storage.session.set({ [`aiWindowForTab:${created.id}`]: newWindow.id });
     const prevManaged = await getManagedAiTabIds();
     await saveManagedAiTabIds([...prevManaged, created.id]);
     await ensureAntigravityTabGroup(created, settings, agentCtx);
     void broadcastState({ settings });
-    const finalTab = args.waitForLoad === false ? created : await waitForTabComplete(created.id);
+    const finalTab = args.waitForLoad === false ? created : await waitForTabComplete(created.id, Math.min(20_000, deadlineAt - Date.now()));
     if (!finalTab) throw new Error("Tab was closed before loading completed.");
+    if (args.waitForLoad !== false && (finalTab.status !== "complete" || finalTab.pendingUrl)) throw new Error("Tab load timed out.");
     void maybeShowHud(finalTab.id, settings, "已打开新标签页", "Opened tab", agentCtx);
     return {
       ok: true,
@@ -1473,6 +1630,7 @@ async function executeTool(
     const domainErr = getDomainPolicyBlockReason(existing?.url || "", settings);
     if (domainErr) throw new Error(domainErr);
 
+    check();
     const tab = await chrome.tabs.update(args.tabId, { active: true });
     if (tab?.windowId) {
       await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
@@ -1486,6 +1644,7 @@ async function executeTool(
     const domainErr = getDomainPolicyBlockReason(existing?.url || "", settings);
     if (domainErr) throw new Error(domainErr);
 
+    check();
     await safeRemoveTabs([args.tabId]);
     await broadcastState();
     return { ok: true, closedTabId: args.tabId };
@@ -1497,15 +1656,18 @@ async function executeTool(
     assertUrlPermitted(args.url, settings);
 
     await ensureAntigravityTabGroup(tab, settings, agentCtx);
+    check();
     await chrome.tabs.update(tab.id, { url: args.url });
-    const finalTab = args.waitForLoad === false ? await chrome.tabs.get(tab.id) : await waitForTabComplete(tab.id);
+    const finalTab = args.waitForLoad === false ? await chrome.tabs.get(tab.id) : await waitForTabComplete(tab.id, Math.min(20_000, deadlineAt - Date.now()));
     if (!finalTab) throw new Error("Tab was closed during navigation.");
+    if (args.waitForLoad !== false && (finalTab.status !== "complete" || finalTab.pendingUrl)) throw new Error("Navigation timed out.");
     void maybeShowHud(finalTab.id, settings, "正在导航页面", "Navigated page", agentCtx);
     return { ok: true, tabId: finalTab.id, title: finalTab.title || "", url: finalTab.url || args.url };
   }
 
   if (tool === "browser_go_back") {
     await ensureAntigravityTabGroup(tab, settings, agentCtx);
+    check();
     await chrome.tabs.goBack(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
     if (!finalTab) throw new Error("Tab was closed while navigating back.");
@@ -1515,6 +1677,7 @@ async function executeTool(
 
   if (tool === "browser_go_forward") {
     await ensureAntigravityTabGroup(tab, settings, agentCtx);
+    check();
     await chrome.tabs.goForward(tab.id);
     const finalTab = await waitForTabComplete(tab.id, 10_000);
     if (!finalTab) throw new Error("Tab was closed while navigating forward.");
@@ -1525,6 +1688,7 @@ async function executeTool(
   if (tool === "browser_reload") {
     assertTabAccessible(tab, settings);
     await ensureAntigravityTabGroup(tab, settings, agentCtx);
+    check();
     await chrome.tabs.reload(tab.id, { bypassCache: Boolean(args.bypassCache) });
     const finalTab = await waitForTabComplete(tab.id, 15_000);
     if (!finalTab) throw new Error("Tab was closed during reload.");
@@ -1538,16 +1702,41 @@ async function executeTool(
     await ensureAntigravityTabGroup(tab, settings, agentCtx);
   }
 
+  check();
   if (tool === "browser_screenshot") {
-    if (!tab.active) {
-      await chrome.tabs.update(tab.id, { active: true });
-      await new Promise((r) => setTimeout(r, 120));
+    const active = async () => (await chrome.tabs.query({ active: true, windowId: tab.windowId }))[0];
+    const previous = await active();
+    if (!previous) throw new Error("No active tab to capture.");
+    const switching = previous.id !== tab.id;
+    if (switching && !await chrome.permissions.contains({ origins: ["<all_urls>"] })) {
+      throw new Error("Capture requires a Chrome capture grant. Activate the target and grant access first.");
     }
     const format = args.format === "jpeg" ? "jpeg" : "png";
-    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
-      format,
-      ...(format === "jpeg" ? { quality: Math.min(Math.max(Number(args.quality) || 85, 10), 100) } : {}),
-    });
+    let dataUrl;
+    const verify = async () => {
+      const current = await active();
+      if (current?.id !== tab.id || current.url !== tab.url || current.pendingUrl) {
+        throw new Error("Capture target changed. Image discarded.");
+      }
+      assertTabAccessible(current, settings);
+      check();
+    };
+    try {
+      if (switching) {
+        await chrome.tabs.update(tab.id, { active: true });
+        await new Promise(r => setTimeout(r, 120));
+      }
+      await verify();
+      dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, {
+        format,
+        ...(format === "jpeg" ? { quality: Math.min(Math.max(Number(args.quality) || 85, 10), 100) } : {}),
+      });
+      await verify();
+    } finally {
+      if (switching && (await active())?.id === tab.id) {
+        await chrome.tabs.update(previous.id, { active: true }).catch(() => {});
+      }
+    }
     const base64 = dataUrl.replace(/^data:image\/[a-z]+;base64,/, "");
     void maybeShowHud(tab.id, settings, "已捕获页面截图", "Captured screenshot", agentCtx);
     return {
@@ -1560,15 +1749,39 @@ async function executeTool(
     };
   }
 
-  if (tool === "browser_snapshot") {
+  if (tool === "browser_verify_action" || tool === "browser_wait_until_stable") {
+    const stable = tool === "browser_wait_until_stable";
+    const end = Math.min(deadlineAt, Date.now() + (args.timeoutMs ?? 5000));
+    const quietMs = args.quietMs ?? 300;
+    const started = Date.now();
+    do {
+      check();
+      const live = await getRuntimeState();
+      if (live.takeover?.active) return pausedResult(live.takeover);
+      if (live.killSwitchActive) throw new Error("Wait interrupted.");
+      assertTabAccessible(await chrome.tabs.get(tab.id), settings);
+      const observed = await runInTab(tab.id, injectedObserve, [{
+        ...args, stable, quietMs, sliceMs: Math.min(quietMs + 600, end - Date.now()),
+      }]);
+      if (observed.matched && Date.now() <= end) {
+        return { ok: true, tabId: tab.id, verified: true, waitedMs: Date.now() - started };
+      }
+      await new Promise(resolve => setTimeout(resolve, Math.max(0, Math.min(100, end - Date.now()))));
+    } while (Date.now() < end);
+    throw new Error(stable ? "DOM stability timeout." : "Outcome not verified. Check the page before retrying.");
+  }
+
+  if (tool === "browser_snapshot" || tool === "browser_snapshot_diff") {
     void maybeShowHud(tab.id, settings, "正在分析页面交互元素", "Scanning page structure", agentCtx);
-    const res = await runInTab(tab.id, injectedSnapshot, [args]);
+    const res = await readWithRetry(tab, injectedSnapshot, {
+      ...args, diff: tool === "browser_snapshot_diff", owner: hub,
+    }, settings, check);
     return { ok: true, tabId: tab.id, ...res };
   }
 
   if (tool === "browser_read_page") {
     void maybeShowHud(tab.id, settings, "正在读取页面正文", "Reading page text", agentCtx);
-    const res = await runInTab(tab.id, injectedReadPage, [args]);
+    const res = await readWithRetry(tab, injectedReadPage, { ...args, reportErrors: true }, settings, check);
     return { ok: true, tabId: tab.id, ...res };
   }
 
@@ -1589,7 +1802,7 @@ async function executeTool(
   if (tool === "browser_fill_form") {
     const count = args.fields?.length || 0;
     void maybeShowHud(tab.id, settings, `正在填写表单（${count} 项）`, `Fill form (${count} fields)`, agentCtx);
-    const res = await runInTab(tab.id, injectedFillForm, [args]);
+    const res = await runInTab(tab.id, injectedFillForm, [{ ...args, deadlineAt: Number.isFinite(deadlineAt) ? deadlineAt : undefined }]);
     return { ...res, tabId: tab.id };
   }
 
@@ -1622,20 +1835,23 @@ async function executeTool(
   if (tool === "browser_set_files") {
     const target = args.ref || args.selector;
     void maybeShowHud(tab.id, settings, `设置上传文件 → ${target}`, `Set files → ${target}`, agentCtx);
-    const res = await setFilesViaDebugProtocol(tab, args);
+    const res = await setFilesViaDebugProtocol(tab, args, check, settings);
     return { ...res, tabId: tab.id };
   }
 
   if (tool === "browser_wait_for") {
     if (args.delayMs && !args.text && !args.textGone && !args.selector) {
       const ms = Math.min(Math.max(Number(args.delayMs) || 500, 100), 15_000);
+      if (Date.now() + ms >= deadlineAt) throw new Error("Delay exceeds request deadline.");
       await new Promise((r) => setTimeout(r, ms));
       return { ok: true, tabId: tab.id, waitedMs: ms };
     }
     const timeoutMs = Math.min(Math.max(Number(args.timeoutMs) || 10_000, 500), 20_000);
-    const deadline = Date.now() + timeoutMs;
+    const deadline = Math.min(deadlineAt, Date.now() + timeoutMs);
     while (Date.now() < deadline) {
+      check();
       const { runtimeState: liveState } = await chrome.storage.session.get({ runtimeState: {} });
+      if (liveState?.takeover?.active) return pausedResult(liveState.takeover);
       if (liveState?.killSwitchActive) {
         throw new Error("Wait aborted because Kill Switch / Esc stop was triggered.");
       }
@@ -1677,11 +1893,40 @@ function stopHeartbeat(hubId = null) {
   }
 }
 
+const backoff = new Map();
+const manuallyStopped = new Set();
+
+function cancelReconnect(id) {
+  clearTimeout(backoff.get(id)?.timer);
+  backoff.delete(id);
+}
+
+function scheduleReconnect(id) {
+  if (manuallyStopped.has(id) || hubSockets.has(id)) return;
+  const attempt = (backoff.get(id)?.attempt || 0) + 1;
+  cancelReconnect(id);
+  const timer = setTimeout(async () => {
+    const settings = await getSettings();
+    if (backoff.get(id)?.timer !== timer) return;
+    if (!settings.autoConnect || settings.hubs?.[id]?.enabled === false || hubSockets.has(id) || manuallyStopped.has(id)) {
+      cancelReconnect(id);
+      return;
+    }
+    await connectBridge(id, true).catch(() => cancelReconnect(id));
+  }, Math.min(15000, 500 * 2 ** Math.min(attempt - 1, 5)));
+  backoff.set(id, { timer, attempt });
+}
+
 function disconnectBridge(hubIdOrReason = "", maybeReason = "") {
   const isSpecificHub = hubIdOrReason && Object.prototype.hasOwnProperty.call(DEFAULT_HUBS, hubIdOrReason);
   if (isSpecificHub) {
     const hubId = hubIdOrReason;
     const reason = maybeReason || "User disconnected";
+    if (reason !== "Reconnecting") {
+      manuallyStopped.add(hubId);
+      cancelReconnect(hubId);
+      forgetPending({ hub: hubId });
+    }
     stopHeartbeat(hubId);
     const entry = hubSockets.get(hubId);
     if (entry?.ws) {
@@ -1693,7 +1938,7 @@ function disconnectBridge(hubIdOrReason = "", maybeReason = "") {
     return;
   }
   const reason = hubIdOrReason || "User disconnected";
-  for (const id of Array.from(hubSockets.keys())) {
+  for (const id of Object.keys(DEFAULT_HUBS)) {
     disconnectBridge(id, reason);
   }
 }
@@ -1715,7 +1960,11 @@ async function setHubRuntime(hubId, patch) {
   });
 }
 
-async function connectBridge(hubId = "antigravity") {
+async function connectBridge(hubId = "antigravity", automatic = false) {
+  if (!automatic) {
+    manuallyStopped.delete(hubId);
+    cancelReconnect(hubId);
+  }
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
   if (state.killSwitchActive) {
     throw new Error("Kill Switch is active. Release Kill Switch before connecting.");
@@ -1729,8 +1978,9 @@ async function connectBridge(hubId = "antigravity") {
     throw new Error(`Port for ${hubCfg.label} must be between 1024 and 65535.`);
   }
 
+  if (manuallyStopped.has(hubId) || (automatic && (!settings.autoConnect || hubCfg.enabled === false))) return;
   const existing = hubSockets.get(hubId);
-  if (existing?.ws && existing.ws.readyState === WebSocket.OPEN) {
+  if (existing?.ws && [WebSocket.CONNECTING, WebSocket.OPEN].includes(existing.ws.readyState)) {
     return { ok: true, hubId, alreadyConnected: true };
   }
 
@@ -1740,6 +1990,7 @@ async function connectBridge(hubId = "antigravity") {
 
   // STRICT SECURITY INVARIANT: Connect ONLY to 127.0.0.1 loopback, never pass token in URL
   const wsUrl = `ws://127.0.0.1:${port}/bridge`;
+  if (manuallyStopped.has(hubId) || hubSockets.has(hubId)) return;
   const ws = new WebSocket(wsUrl);
   const entry = { ws, heartbeatTimer: null };
   hubSockets.set(hubId, entry);
@@ -1769,7 +2020,9 @@ async function connectBridge(hubId = "antigravity") {
       return;
     }
 
+    if (hubSockets.get(hubId)?.ws !== ws) return;
     if (msg.type === "auth_ok") {
+      cancelReconnect(hubId);
       await setHubRuntime(hubId, {
         connected: true,
         connecting: false,
@@ -1800,16 +2053,23 @@ async function connectBridge(hubId = "antigravity") {
     if (msg.type === "request" && msg.id != null) {
       const started = Date.now();
       try {
-        const result = await executeTool(msg.tool, msg.args, { agentCtx });
+        const result = await executeTool(msg.tool, msg.args, {
+          agentCtx, deadlineAt: msg.deadlineAt,
+          connected: () => hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN,
+        });
         if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: "response", id: msg.id, ok: true, result }));
+          const payload = JSON.stringify({ type: "response", id: msg.id, ok: true, result });
+          ws.send(payload);
+          if (msg.tool !== "browser_performance_stats") {
+            measure(hubId, msg.tool, started, result.ok === true, new TextEncoder().encode(payload).length, result.paused);
+          }
         }
         if (msg.tool !== "browser_status") {
           const safeArgs = redactArgsForAudit(msg.tool, msg.args, result);
           await appendAuditLog({
             agent: agentCtx.label,
             tool: msg.tool,
-            ok: true,
+            ok: result?.ok !== false,
             durationMs: Date.now() - started,
             args: safeArgs,
             tabId: result?.tabId ?? msg.args?.tabId ?? null,
@@ -1818,6 +2078,7 @@ async function connectBridge(hubId = "antigravity") {
         }
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
+        measure(hubId, msg.tool, started, false, new TextEncoder().encode(errMsg).length);
         if (hubSockets.get(hubId)?.ws === ws && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({ type: "response", id: msg.id, ok: false, error: errMsg }));
         }
@@ -1836,9 +2097,12 @@ async function connectBridge(hubId = "antigravity") {
 
   ws.addEventListener("close", async (ev) => {
     if (hubSockets.get(hubId)?.ws === ws) {
-      hubSockets.delete(hubId);
       stopHeartbeat(hubId);
+      hubSockets.delete(hubId);
+      if (ev.code === 4003) { manuallyStopped.add(hubId); cancelReconnect(hubId); }
+      else if ((await getSettings()).autoConnect) scheduleReconnect(hubId);
       const cur = await getRuntimeState();
+      if (hubSockets.has(hubId)) return;
       const prevErr = cur.hubs?.[hubId]?.lastError || "";
       await setHubRuntime(hubId, {
         connected: false,
@@ -1890,6 +2154,7 @@ async function triggerKillSwitch() {
   if (hadPendingApprovals || hadTakeoverWaiters) {
     await new Promise((r) => setTimeout(r, 10));
   }
+  forgetPending();
   disconnectBridge("Kill Switch activated");
   await clearHudOnActiveTabs(prevTakeoverTabId);
   await chrome.alarms.clear(RECONNECT_ALARM);
@@ -1933,6 +2198,8 @@ chrome.runtime.onStartup.addListener(async () => {
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  forgetPending({ tabId });
+  await chrome.storage.session.remove(`aiWindowForTab:${tabId}`);
   const prev = await getManagedAiTabIds();
   if (prev.includes(tabId)) {
     await saveManagedAiTabIds(prev.filter((id) => id !== tabId));
@@ -1941,6 +2208,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
+  if (changeInfo?.url || changeInfo?.status === "loading") forgetPending({ tabId });
   if (changeInfo?.status !== "complete") return;
   const [settings, state] = await Promise.all([getSettings(), getRuntimeState()]);
   const takeover = state.takeover;
@@ -1980,8 +2248,8 @@ chrome.alarms.onAlarm.addListener(async (alarm) => {
   if (state.killSwitchActive || !settings.autoConnect || !settings.token) return;
   for (const hubId of Object.keys(DEFAULT_HUBS)) {
     const entry = hubSockets.get(hubId);
-    if (!entry?.ws || entry.ws.readyState === WebSocket.CLOSED) {
-      await connectBridge(hubId).catch(() => {});
+    if (!backoff.has(hubId) && (!entry?.ws || entry.ws.readyState === WebSocket.CLOSED)) {
+      await connectBridge(hubId, true).catch(() => {});
     }
   }
 });
@@ -2013,7 +2281,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             aiTabCount: aiTabStats.closeableCount,
             managedAiTabCount: aiTabStats.managedCount,
           },
-          auditLogs: auditLogs.slice(0, 60),
+          performance: stats(), auditLogs: auditLogs.slice(0, 60),
           extensionId: chrome.runtime.id,
         });
         return;

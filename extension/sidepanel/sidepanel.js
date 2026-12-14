@@ -321,6 +321,17 @@ function renderState(payload) {
     els.approvalCard.classList.add("hidden");
   }
 
+  const metrics = payload.performance;
+  if (metrics) {
+    const format = m => `${m.calls} calls  /  ${m.failures} failed  /  ${m.pauses} paused  /  median ${m.medianMs} ms  /  p95 ${m.p95Ms} ms  /  ${(m.outputBytes / 1024).toFixed(1)} KiB`;
+    document.getElementById("performance-summary").textContent = format(metrics);
+    const rows = Object.entries(metrics.tools).map(([name, data]) => {
+      const row = document.createElement("p");
+      row.textContent = name.replace(/^browser_/, "") + "  " + format(data);
+      return row;
+    });
+    document.getElementById("performance-tools").replaceChildren(...rows);
+  }
   renderAuditLogs(auditLogs || []);
 }
 

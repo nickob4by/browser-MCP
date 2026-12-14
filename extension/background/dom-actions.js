@@ -223,7 +223,7 @@ export function injectedClearHud() {
 
 /**
  * Capture a lightweight interactive DOM & accessibility snapshot.
- * Tags every interactive element with data-mcp-pilot-ref="eN" (including open Shadow DOM).
+ * Tags every interactive element with a snapshot-specific data-mcp-pilot-ref (including open Shadow DOM).
  */
 export function injectedSnapshot(options) {
   const maxElements = Math.min(Math.max(Number(options?.maxElements) || 150, 10), 500);
@@ -265,6 +265,7 @@ export function injectedSnapshot(options) {
 
   const collectRoots = (startRoot) => {
     const roots = [startRoot];
+    if (startRoot.shadowRoot) roots.push(startRoot.shadowRoot);
     for (let idx = 0; idx < roots.length; idx += 1) {
       const r = roots[idx];
       for (const el of r.querySelectorAll("*")) {
@@ -274,14 +275,18 @@ export function injectedSnapshot(options) {
     return roots;
   };
 
-  const docRoots = collectRoots(document);
-
-  // Phase 1 (write-only): clear previous ref tags before any layout/style reads
-  for (const r of docRoots) {
-    for (const el of r.querySelectorAll("[data-mcp-pilot-ref]")) {
-      el.removeAttribute("data-mcp-pilot-ref");
-    }
-  }
+  // Isolated-world state survives executeScript calls for this document only.
+  // Weak references avoid retaining detached controls between snapshots.
+  const state = globalThis.__pilotSnapshotState ??= {
+    tagged: [], sequence: 0, prefix: crypto.getRandomValues(new Uint32Array(1))[0].toString(36)
+  };
+  const diff = options?.diff === true;
+  const signature = JSON.stringify([scopedSelector, filterText, maxElements, includeViewportOnly, options?.owner, location.href]);
+  const previous = diff && options.since && options.since === state.delta?.id &&
+    state.delta.signature === signature ? state.delta : null;
+  state.delta = null;
+  for (const weak of state.tagged) weak.deref()?.removeAttribute("data-mcp-pilot-ref");
+  state.tagged = [];
 
   // Phase 2 (read-only): measure visibility/rect/text without DOM mutations (prevents layout thrashing)
   const getVisibleRect = (el) => {
@@ -358,7 +363,7 @@ export function injectedSnapshot(options) {
   const collected = [];
   const pendingRefs = [];
   const seen = new Set();
-  let seq = 0;
+
 
   const visitRoot = (root) => {
     const nodes = root.querySelectorAll(INTERACTIVE_SELECTOR);
@@ -368,7 +373,7 @@ export function injectedSnapshot(options) {
       seen.add(el);
       if (el.id === "__chrome_mcp_pilot_hud__") continue;
       const rect = getVisibleRect(el);
-      if (!rect) continue;
+      if (!rect && !el.matches('input[type="file"]')) continue;
 
       const tag = el.tagName.toLowerCase();
       const inputType = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
@@ -383,8 +388,7 @@ export function injectedSnapshot(options) {
         if (!hay.includes(filterText)) continue;
       }
 
-      seq += 1;
-      const ref = `e${seq}`;
+      const ref = previous?.refs.get(el) || `e${state.prefix}_${++state.sequence}`;
       pendingRefs.push([el, ref]);
 
       const item = {
@@ -393,7 +397,13 @@ export function injectedSnapshot(options) {
         role,
         name,
       };
-      if (!compact) {
+      if (inputType === "file") {
+        item.accept = el.accept.slice(0, 160);
+        item.multiple = el.multiple;
+        item.fileCount = el.files.length;
+        item.hidden = !rect;
+      }
+      if (!compact && !diff && rect) {
         item.rect = {
           x: Math.round(rect.left),
           y: Math.round(rect.top),
@@ -402,6 +412,11 @@ export function injectedSnapshot(options) {
         };
       }
 
+      if (["checkbox", "radio", "switch"].includes(role)) {
+        const checked = el.getAttribute("aria-checked");
+        if (checked === "mixed") item.checked = "mixed";
+        else if (checked === "true" || checked === "false") item.checked = checked === "true";
+      }
       if (inputType) item.type = inputType;
       if (placeholder && placeholder !== name) item.placeholder = placeholder;
       if (el.disabled || el.getAttribute("aria-disabled") === "true") item.disabled = true;
@@ -412,7 +427,7 @@ export function injectedSnapshot(options) {
 
       if (tag === "input") {
         if (inputType === "checkbox" || inputType === "radio") {
-          item.checked = Boolean(el.checked);
+          item.checked = el.indeterminate ? "mixed" : Boolean(el.checked);
         } else if (inputType === "password") {
           // SECURITY: never read back password plaintexts into LLM context
           item.masked = true;
@@ -439,7 +454,7 @@ export function injectedSnapshot(options) {
     }
   };
 
-  const targetRoots = scopeRoot === document ? docRoots : collectRoots(scopeRoot);
+  const targetRoots = collectRoots(scopeRoot);
   for (const r of targetRoots) {
     if (collected.length >= maxElements) break;
     visitRoot(r);
@@ -462,6 +477,23 @@ export function injectedSnapshot(options) {
   // Phase 3 (write-only): apply data-mcp-pilot-ref tags after all reads finish
   for (const [el, ref] of pendingRefs) {
     el.setAttribute("data-mcp-pilot-ref", ref);
+    state.tagged.push(new WeakRef(el));
+  }
+
+  if (diff) {
+    // Keep only the last scoped generation in the extension isolated world.
+    const refs = new WeakMap(pendingRefs);
+    const items = new Map(collected.map(item => [item.ref, JSON.stringify(item)]));
+    const id = `${state.prefix}-${++state.sequence}`;
+    state.delta = { id, signature, refs, items };
+    const changes = collected.filter(item => items.get(item.ref) !== previous?.items.get(item.ref));
+    const removed = previous ? [...previous.items.keys()].filter(key => !items.has(key)) : [];
+    const order = [...items.keys()];
+    const moved = previous && order.join() !== [...previous.items.keys()].join();
+    return {
+      snapshotId: id, reset: !previous, changes, removed, elementCount: items.size,
+      ...(moved ? { order } : {}), ...(items.size === maxElements ? { limitReached: true } : {}),
+    };
   }
 
   if (compact) {
@@ -479,8 +511,14 @@ export function injectedSnapshot(options) {
       const parts = [`[${item.ref}]`, kind];
       if (item.name) parts.push(`"${item.name}"`);
       else if (item.placeholder) parts.push(`placeholder="${item.placeholder}"`);
+      if (item.type === "file") {
+        parts.push("use browser_set_files", `selected=${item.fileCount}`);
+        if (item.hidden) parts.push("[hidden]");
+        if (item.accept) parts.push(`accept="${item.accept}"`);
+        if (item.multiple) parts.push("[multiple]");
+      }
       if (item.disabled) parts.push("[disabled]");
-      if (item.checked !== undefined) parts.push(item.checked ? "[checked]" : "[unchecked]");
+      if (item.checked !== undefined) parts.push(item.checked === "mixed" ? "[mixed]" : item.checked ? "[checked]" : "[unchecked]");
       if (item.masked) parts.push(`[masked len=${item.valueLength || 0}]`);
       else if (item.value) parts.push(`val="${String(item.value).slice(0, 60)}"`);
       if (item.href) parts.push(`-> ${item.href.slice(0, 100)}`);
@@ -517,7 +555,21 @@ export function injectedReadPage(options) {
 
   const root = selector ? document.querySelector(selector) : document.body;
   if (!root) {
+    if (options?.reportErrors) return { ok: false, error: `Selector not found: ${selector}` };
     throw new Error(`Selector not found: ${selector}`);
+  }
+
+  let history;
+  if (options?.conversation) {
+    const { header, recipient, outgoing } = options.conversation;
+    const headers = root.querySelectorAll(header);
+    if (!selector || document.querySelectorAll(selector).length !== 1 || headers.length !== 1 ||
+        !headers[0].getClientRects().length || headers[0].innerText.trim() !== recipient.trim()) {
+      if (options.reportErrors) return { ok: false, error: "Conversation target ambiguous or recipient mismatch." };
+      throw new Error("Conversation target ambiguous or recipient mismatch.");
+    }
+    const count = [...root.querySelectorAll(outgoing)].filter(el => el.getClientRects().length).length;
+    history = { recipient, renderedOutgoing: count, priorContact: count ? "observed" : "unknown" };
   }
 
   const rawText = (root.innerText || root.textContent || "")
@@ -529,6 +581,7 @@ export function injectedReadPage(options) {
   return {
     title: document.title || "",
     url: location.href,
+    ...(history ? { history } : {}),
     totalChars: rawText.length,
     offset,
     returnedChars: slice.length,
@@ -560,6 +613,9 @@ export function injectedClick(options) {
     throw new Error(`Element not found (${options?.ref || options?.selector}). Call browser_snapshot first.`);
   }
 
+  if (el.matches(":disabled") || el.closest('[aria-disabled="true"]')) {
+    return { ok: false, error: "Click target is disabled." };
+  }
   el.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
   const rect = el.getBoundingClientRect();
   const cx = rect.left + rect.width / 2;
@@ -624,6 +680,9 @@ export function injectedType(options) {
     throw new Error(`Input element not found (${options?.ref || options?.selector}). Call browser_snapshot first.`);
   }
 
+  if (el.matches(":disabled, [readonly]") || el.closest('[aria-disabled="true"]')) {
+    return { ok: false, error: "Input cannot be edited." };
+  }
   const text = String(options?.text ?? "");
   const clearFirst = options?.clearFirst !== false;
   const pressEnter = Boolean(options?.pressEnter);
@@ -657,15 +716,11 @@ export function injectedType(options) {
 
   if (pressEnter) {
     const keyOpts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    el.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
+    const proceed = el.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
     el.dispatchEvent(new KeyboardEvent("keypress", keyOpts));
     el.dispatchEvent(new KeyboardEvent("keyup", keyOpts));
     const form = el.closest("form");
-    if (form && typeof form.requestSubmit === "function") {
-      try {
-        form.requestSubmit();
-      } catch {}
-    }
+    if (proceed && form && typeof form.requestSubmit === "function") form.requestSubmit();
   }
 
   return {
@@ -680,7 +735,7 @@ export function injectedType(options) {
 /**
  * Batch-fill form fields (text, email, password, checkbox, radio, select) and optionally submit.
  */
-export function injectedFillForm(options) {
+export async function injectedFillForm(options) {
   let cachedRoots = null;
   const findTarget = (ref, selector) => {
     const query = ref ? `[data-mcp-pilot-ref="${CSS.escape(ref)}"]` : selector;
@@ -711,7 +766,11 @@ export function injectedFillForm(options) {
   let lastEl = null;
   let touchedPassword = false;
 
+  const checkDeadline = () => {
+    if (Date.now() >= options.deadlineAt) throw new Error("Form deadline reached. Verify partially applied fields.");
+  };
   for (const field of fields) {
+    checkDeadline();
     const el = findTarget(field.ref, field.selector);
     if (!el) {
       throw new Error(`Form field not found (${field.ref || field.selector}).`);
@@ -723,15 +782,22 @@ export function injectedFillForm(options) {
     const tag = el.tagName.toLowerCase();
     const type = tag === "input" ? (el.getAttribute("type") || "text").toLowerCase() : "";
 
-    if (tag === "input" && (type === "checkbox" || type === "radio")) {
-      const desired = Boolean(field.value);
-      if (el.checked !== desired) {
+    const nativeChoice = tag === "input" && ["checkbox", "radio"].includes(type);
+    const role = nativeChoice ? type : el.getAttribute("role");
+    if (["checkbox", "radio", "switch"].includes(role)) {
+      if (typeof field.value !== "boolean") throw new Error("Choice fields require a boolean.");
+      const desired = field.value;
+      const read = () => nativeChoice ? (el.indeterminate ? "mixed" : String(el.checked)) : el.getAttribute("aria-checked");
+      if (read() !== String(desired)) {
+        if (el.disabled || el.getAttribute("aria-disabled") === "true" ||
+            !["true", "false", "mixed"].includes(read()) || (role === "radio" && !desired)) {
+          throw new Error("Cannot safely change this choice. Check its state or select another radio.");
+        }
         el.click();
-        el.checked = desired;
-        el.dispatchEvent(new Event("input", { bubbles: true }));
-        el.dispatchEvent(new Event("change", { bubbles: true }));
+        for (let i = 0; i < 10 && read() !== String(desired); i++) await new Promise(r => setTimeout(r, 25));
+        if (!el.isConnected || read() !== String(desired)) throw new Error("Choice change unverified. Refresh the snapshot.");
       }
-      results.push({ target: field.ref || field.selector, type, checked: Boolean(el.checked) });
+      results.push({ target: field.ref || field.selector, type: role, checked: desired });
     } else if (tag === "select") {
       const strVal = String(field.value ?? "");
       const opt = Array.from(el.options).find(
@@ -768,25 +834,25 @@ export function injectedFillForm(options) {
     }
   }
 
+  checkDeadline();
   let submitted = false;
   if (options?.submitRef || options?.submitSelector) {
     const btn = findTarget(options.submitRef, options.submitSelector);
     if (!btn) {
       throw new Error(`Submit element not found (${options.submitRef || options.submitSelector}).`);
     }
+    if (btn.matches(":disabled") || btn.closest('[aria-disabled="true"]')) {
+      return { ok: false, error: "Submit target is disabled." };
+    }
     btn.scrollIntoView({ behavior: "instant", block: "center", inline: "center" });
     btn.click();
     submitted = true;
   } else if (options?.pressEnterOnLast && lastEl) {
     const keyOpts = { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true };
-    lastEl.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
+    const proceed = lastEl.dispatchEvent(new KeyboardEvent("keydown", keyOpts));
     lastEl.dispatchEvent(new KeyboardEvent("keyup", keyOpts));
     const form = lastEl.closest("form");
-    if (form && typeof form.requestSubmit === "function") {
-      try {
-        form.requestSubmit();
-      } catch {}
-    }
+    if (proceed && form && typeof form.requestSubmit === "function") form.requestSubmit();
     submitted = true;
   }
 
@@ -864,15 +930,11 @@ export function injectedPressKey(options) {
     bubbles: true,
     cancelable: true,
   };
-  target.dispatchEvent(new KeyboardEvent("keydown", init));
+  const proceed = target.dispatchEvent(new KeyboardEvent("keydown", init));
   target.dispatchEvent(new KeyboardEvent("keypress", init));
   target.dispatchEvent(new KeyboardEvent("keyup", init));
 
-  if (key === "Enter" && target.closest?.("form")) {
-    try {
-      target.closest("form").requestSubmit();
-    } catch {}
-  }
+  if (proceed && key === "Enter" && target.closest?.("form")) target.closest("form").requestSubmit();
 
   return { ok: true, key, targetTag: target.tagName?.toLowerCase() || "document" };
 }
@@ -984,9 +1046,10 @@ export function injectedWaitForSlice(options) {
   const sliceMs = Math.min(Math.max(Number(options?.sliceMs) || 1500, 100), 5000);
 
   const checkNow = () => {
-    if (selector && !document.querySelector(selector)) return false;
+    const scope = options?.scope ? document.querySelector(options.scope) : document;
+    if (!scope || (selector && !scope.querySelector(selector))) return false;
     if (wantedText || goneText) {
-      const bodyText = document.body?.innerText || "";
+      const bodyText = (scope === document ? document.body : scope)?.innerText || "";
       if (wantedText && !bodyText.includes(wantedText)) return false;
       if (goneText && bodyText.includes(goneText)) return false;
     }
@@ -1061,4 +1124,63 @@ export function injectedWaitForSlice(options) {
 
     sliceTimer = setTimeout(() => finish(checkNow()), sliceMs);
   });
+}
+
+
+// Self-contained for chrome.scripting.executeScript. No page-supplied code is run.
+export function injectedObserve(options) {
+  try {
+    const nodes = document.querySelectorAll(options.selector);
+    if (nodes.length > 1) return { ok: false, error: "Ambiguous target. Use a unique selector." };
+    const node = nodes[0];
+    if (!node) return { matched: false };
+    if (!options.stable) {
+      const visible = node.getClientRects().length > 0 && getComputedStyle(node).visibility === "visible";
+      const matched = options.filename !== undefined
+        ? node.type === "file" && [...node.files].some(file => file.name === options.filename)
+        : visible && (options.text === undefined || node.innerText?.includes(options.text)) &&
+          (options.checked === undefined || (node.matches('input[type="checkbox"],input[type="radio"]')
+            ? !node.indeterminate && node.checked === options.checked
+            : node.getAttribute("aria-checked") === String(options.checked)));
+      return { matched: Boolean(matched) };
+    }
+    return new Promise(resolve => {
+      let quiet;
+      const finish = matched => {
+        observer.disconnect();
+        clearTimeout(quiet);
+        clearTimeout(limit);
+        resolve({ matched });
+      };
+      const restart = () => {
+        clearTimeout(quiet);
+        quiet = setTimeout(() => finish(node.isConnected && document.querySelectorAll(options.selector).length === 1 &&
+          document.querySelector(options.selector) === node && node.getAttribute("aria-busy") !== "true"), options.quietMs);
+      };
+      const observer = new MutationObserver(restart);
+      observer.observe(node, { subtree: true, childList: true, characterData: true, attributes: true });
+      const limit = setTimeout(() => finish(false), options.sliceMs);
+      restart();
+    });
+  } catch {
+    return { ok: false, error: "Invalid target selector." };
+  }
+}
+
+export function injectedExtract({ selector, fields, maxRows }) {
+  try {
+    const rows = document.querySelectorAll(selector);
+    if (!rows.length) return { ok: false, error: "No rows matched the requested selector." };
+    const data = [];
+    for (const row of rows) {
+      if (data.length === maxRows) break;
+      data.push(Object.fromEntries(Object.entries(fields).map(([key, css]) => {
+        const el = css === ":scope" ? row : row.querySelector(css);
+        return [key, el?.innerText?.trim().slice(0, 300) ?? null];
+      })));
+    }
+    return { rows: data, truncated: rows.length > data.length, url: location.href, title: document.title };
+  } catch {
+    return { ok: false, error: "Invalid row or field selector." };
+  }
 }

@@ -42,7 +42,37 @@ export function assertSafeHttpUrl(rawUrl) {
   return parsed.toString();
 }
 
+const css = { type: "string", minLength: 1, maxLength: 512 };
+const tabId = { type: "integer", minimum: 1 };
+const timeoutMs = { type: "integer", minimum: 100, maximum: 20000 };
+function browserTool(name, description, properties, required = [], readOnly = true) {
+  return {
+    name: "browser_" + name, description,
+    inputSchema: { type: "object", properties, required, additionalProperties: false },
+    annotations: { readOnlyHint: readOnly, destructiveHint: !readOnly, openWorldHint: true },
+  };
+}
+
 export const TOOL_DEFINITIONS = [
+  browserTool("verify_action", "Wait for one visible target, optionally checking text or checked state. For file inputs verify a filename. A mismatch stops the workflow.", {
+    tabId, selector: css, text: { type: "string", minLength: 1 }, checked: { type: "boolean" }, filename: css, timeoutMs,
+  }, ["selector"]),
+  browserTool("wait_until_stable", "Wait for a unique DOM subtree to stop mutating and clear aria-busy.", {
+    tabId, selector: css, quietMs: { type: "integer", minimum: 50, maximum: 3000 }, timeoutMs,
+  }, ["selector"]),
+  browserTool("snapshot_diff", "First call returns controls. Pass the last snapshotId as since with identical scope for changes and removals. Replace cached state on reset.", {
+    tabId, selector: css, since: css, maxElements: { type: "integer", minimum: 10, maximum: 500 },
+  }),
+  browserTool("batch_extract", "Read up to six URLs in parallel. Select rows by CSS and map field names to relative selectors for text. Use :scope for the row.", {
+    urls: { type: "array", items: { type: "string" }, minItems: 1, maxItems: 6 },
+    selector: css, fields: { type: "object", additionalProperties: css, minProperties: 1, maxProperties: 10 },
+    maxRows: { type: "integer", minimum: 1, maximum: 50 }, concurrency: { type: "integer", minimum: 1, maximum: 3 },
+    readySelector: css, readyTimeoutMs: { type: "integer", minimum: 100, maximum: 15000 },
+  }, ["urls", "selector", "fields"]),
+  browserTool("resume_workflow", "Consume a paused workflow token once within five minutes on the original tab. Review remaining steps before resuming.", {
+    resumeToken: css,
+  }, ["resumeToken"], false),
+  browserTool("performance_stats", "Worker-session latency, error and output byte totals for recent requests to this hub. No page contents.", {}),
   {
     name: "browser_status",
     description:
@@ -73,12 +103,12 @@ export const TOOL_DEFINITIONS = [
   {
     name: "browser_open_tab",
     description:
-      "Open a new Chrome tab in the Antigravity tab group and navigate to an http(s):// URL. Enforces the user's AI tab cap (default: 3; automatically closes the oldest AI-opened tab when exceeded) and respects background-tab mode. Prefer reusing an existing AI tab via browser_navigate for sequential lookups.",
+      "Open a new normal Chrome window with a grouped tab and navigate to an http(s):// URL. Enforces the user's AI tab cap (default: 3; automatically closes the oldest AI-opened tab when exceeded) and respects background-tab mode. Prefer reusing an existing AI tab via browser_navigate for sequential lookups.",
     inputSchema: {
       type: "object",
       properties: {
         url: { type: "string", description: "Target http:// or https:// URL." },
-        active: { type: "boolean", description: "Whether to focus the new tab (default: true; overridden to false if user enabled background AI tabs)." },
+        active: { type: "boolean", description: "Whether to focus the new window (default: true; overridden to false if user enabled background AI tabs)." },
         waitForLoad: { type: "boolean", description: "Wait until tab finishes loading (default: true)." },
       },
       required: ["url"],
@@ -167,7 +197,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "browser_snapshot",
     description:
-      "Capture a lightweight, structured interactive DOM & accessibility snapshot of the page. Assigns deterministic element refs (e1, e2, ...) to buttons, links, inputs, password fields, selects, and checkboxes. Pass 'selector' (e.g. 'main' or 'dialog[open]') and 'compact: true' to cut snapshot token usage by ~70% on complex pages.",
+      "Capture a lightweight, structured interactive DOM & accessibility snapshot of the page. Assigns temporary element refs valid until the next snapshot to buttons, links, inputs, password fields, selects, and checkboxes. Pass 'selector' (e.g. 'main' or 'dialog[open]') and 'compact: true' to cut snapshot token usage by ~70% on complex pages.",
     inputSchema: {
       type: "object",
       properties: {
@@ -210,6 +240,15 @@ export const TOOL_DEFINITIONS = [
         selector: {
           type: "string",
           description: "Optional CSS selector to scope extraction (defaults to document.body).",
+        },
+        conversation: {
+          type: "object", additionalProperties: false,
+          description: "With selector, require one visible chat and verify its header. History is limited to rendered messages.",
+          required: ["header", "recipient", "outgoing"],
+          properties: {
+            header: { type: "string" }, recipient: { type: "string" },
+            outgoing: { type: "string", description: "CSS selector for messages sent by the user." }
+          }
         },
         maxChars: {
           type: "integer",
@@ -270,16 +309,17 @@ export const TOOL_DEFINITIONS = [
   {
     name: "browser_set_files",
     description:
-      "Set local files on an <input type=\"file\"> element via Chrome DevTools Protocol (DOM.setFileInputFiles), firing native input/change events like a real picker selection. Use for upload fields that have no snapshot ref (hidden file inputs). Paths must be absolute; the browser process reads them from disk. Target by CSS selector (use 'index' when several inputs match, e.g. index 0 = first upload/CV, index 1 = second/photo) or by snapshot ref. Elements inside shadow DOM are not reachable.",
+      "Set local files on an <input type=\"file\"> element via Chrome DevTools Protocol (DOM.setFileInputFiles), firing native input/change events like a real picker selection. Use the file input ref from a snapshot, including hidden inputs, before clicking any file picker. Paths must be absolute; the browser process reads them from disk. Target by CSS selector (use 'index' when several inputs match, e.g. index 0 = first upload/CV, index 1 = second/photo) or by snapshot ref. Open shadow roots are supported.",
     inputSchema: {
       type: "object",
       properties: {
         ref: { type: "string", description: "Element ref from browser_snapshot (e.g., 'e5')." },
         selector: { type: "string", description: "CSS selector for the file input (e.g., 'input[type=\"file\"]')." },
+        frameSelector: { type: "string", description: "Unique CSS selector for a same-origin upload iframe. Other origins require handoff." },
         index: {
           type: "integer",
           minimum: 0,
-          description: "Which matching element to use when the selector matches multiple inputs (default: 0).",
+          description: "Required zero-based index for ambiguous file selectors.",
         },
         files: {
           type: "array",
@@ -418,6 +458,7 @@ export const TOOL_DEFINITIONS = [
       properties: {
         text: { type: "string", description: "Wait until this text appears on the page." },
         textGone: { type: "string", description: "Wait until this text disappears from the page." },
+        scope: { type: "string", description: "Limit selector and text checks to this CSS container." },
         selector: { type: "string", description: "Wait until an element matching this CSS selector exists." },
         delayMs: { type: "integer", minimum: 100, maximum: 15000, description: "Fixed wait in ms." },
         timeoutMs: {
@@ -450,14 +491,14 @@ export const TOOL_DEFINITIONS = [
   {
     name: "browser_run_workflow",
     description:
-      "Execute a multi-step browser pipeline (up to 15 sequential actions: navigate, click, type, fill_form, select, press_key, scroll, wait_for, snapshot, read_page) in ONE MCP round-trip. Dramatically reduces conversation turns, wall-clock latency, and token usage.",
+      "Execute a multi-step browser pipeline (up to 15 sequential actions: navigate, click, type, fill_form, select, press_key, scroll, wait_for, wait_until_stable, verify_action, snapshot, snapshot_diff, read_page) in ONE MCP round-trip. Dramatically reduces conversation turns, wall-clock latency, and token usage.",
     inputSchema: {
       type: "object",
       properties: {
         tabId: { type: "integer", description: "Optional target tab ID (defaults to active tab)." },
         stopOnError: {
           type: "boolean",
-          description: "Abort remaining steps immediately if a step fails (default: true).",
+          description: "Default true. False permits remaining reads only. Verification failures always stop.",
         },
         compactOutput: {
           type: "boolean",
@@ -482,10 +523,14 @@ export const TOOL_DEFINITIONS = [
                   "click",
                   "type",
                   "fill_form",
+                  "set_files",
                   "select",
                   "press_key",
                   "scroll",
                   "wait_for",
+                  "verify_action",
+                  "wait_until_stable",
+                  "snapshot_diff",
                   "snapshot",
                   "read_page",
                 ],
@@ -524,6 +569,8 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           description: "Optional CSS selector to scope text extraction on each page (e.g. 'main' or 'article').",
         },
+        readySelector: { type: "string", description: "Require this selector before reading each page." },
+        readyTimeoutMs: { type: "integer", minimum: 100, maximum: 15000 },
         maxCharsPerUrl: {
           type: "integer",
           minimum: 500,
@@ -585,6 +632,9 @@ const WORKFLOW_ACTIONS = new Set([
   "press_key",
   "scroll",
   "wait_for",
+  "verify_action",
+  "wait_until_stable",
+  "snapshot_diff",
   "snapshot",
   "read_page",
 ]);
@@ -651,7 +701,16 @@ export function validateToolCall(name, rawArgs) {
     }
   }
 
+  if (name === "browser_read_page" && args.conversation !== undefined) {
+    const c = args.conversation;
+    if (![args.selector, c?.header, c?.recipient, c?.outgoing].every(v => typeof v === "string" && v.trim())) {
+      throw new Error("Conversation requires selector, header, recipient and outgoing.");
+    }
+  }
   if (name === "browser_set_files") {
+    if (args.frameSelector !== undefined && (!args.frameSelector?.trim?.() || args.ref || !args.selector)) {
+      throw new Error("frameSelector requires a CSS file selector instead of a ref.");
+    }
     if (!args.ref && !args.selector) {
       throw new Error("browser_set_files requires either 'ref' or 'selector'.");
     }
@@ -684,7 +743,30 @@ export function validateToolCall(name, rawArgs) {
     });
   }
 
-  if (name === "browser_batch_read") {
+  if (["browser_verify_action", "browser_wait_until_stable", "browser_snapshot_diff",
+       "browser_batch_extract", "browser_resume_workflow", "browser_performance_stats"].includes(name)) {
+    const schema = TOOL_MAP.get(name).inputSchema;
+    for (const key of schema.required) if (!Object.hasOwn(args, key)) throw new Error("Missing " + key);
+    for (const [key, value] of Object.entries(args)) {
+      if (!Object.hasOwn(schema.properties, key)) throw new Error("Unexpected parameter " + key);
+      const rule = schema.properties[key];
+      if ((rule.type === "string" && (typeof value !== "string" || !value.trim() || value.length > (rule.maxLength || 4000))) ||
+          (rule.type === "integer" && (!Number.isInteger(value) || value < rule.minimum || value > rule.maximum)) ||
+          (rule.type === "boolean" && typeof value !== "boolean")) throw new Error("Invalid " + key);
+    }
+    if (args.filename && (args.text || args.checked !== undefined)) throw new Error("Verify filename separately.");
+    if (name === "browser_wait_until_stable" && (args.quietMs ?? 300) >= (args.timeoutMs ?? 5000)) throw new Error("quietMs must be shorter than timeoutMs.");
+  }
+  if (name === "browser_batch_extract") {
+    const fields = args.fields;
+    if (!fields || typeof fields !== "object" || Array.isArray(fields) ||
+        !Object.keys(fields).length || Object.keys(fields).length > 10 ||
+        Object.entries(fields).some(([k,v]) => !/^[a-zA-Z][a-zA-Z0-9_]{0,39}$/.test(k) ||
+          typeof v !== "string" || !v.trim() || v.length > 512)) throw new Error("Invalid extraction fields.");
+  }
+  if (name === "browser_batch_read" || name === "browser_batch_extract") {
+    if (args.readySelector !== undefined && (typeof args.readySelector !== "string" || !args.readySelector.trim())) throw new Error("Expected a readySelector.");
+    if (args.readyTimeoutMs !== undefined && (!Number.isInteger(args.readyTimeoutMs) || args.readyTimeoutMs < 100 || args.readyTimeoutMs > 15000)) throw new Error("Invalid readyTimeoutMs.");
     if (!Array.isArray(args.urls) || args.urls.length === 0 || args.urls.length > 6) {
       throw new Error("browser_batch_read requires 'urls' array with 1 to 6 http(s) URLs.");
     }
